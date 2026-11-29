@@ -85,6 +85,11 @@ Concurrency is configured on `ShinkaEvolveRunner`, not on `EvolutionConfig`.
 | `prompt_evo_top_k_programs` | `int` | `3` | Number of top programs used during prompt evolution. |
 | `prompt_percentile_recompute_interval` | `int` | `20` | Generations between prompt percentile recomputations. |
 
+Each evaluated program counts as a trial when the prompt sampler computes its
+exploration bonus. A prompt that repeatedly generates incorrect programs uses up
+its initial exploration allowance. Prompt fitness is the mean percentile of
+its correct programs, or zero until it produces one.
+
 Resuming prompt evolution reuses stored prompts, including when only the
 initial generation-zero prompt exists. Existing IDs and fitness data are retained.
 
