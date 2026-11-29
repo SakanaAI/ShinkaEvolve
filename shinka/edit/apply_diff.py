@@ -1,4 +1,5 @@
 import re
+from collections import Counter
 from pathlib import Path
 import difflib
 import logging
@@ -419,6 +420,34 @@ def _find_similar_lines(
     return [(line, line_num) for line, line_num, _ in similarities[:max_suggestions]]
 
 
+def _block_ratio_bounds(
+    search_block: str, lines: List[str], size: int
+) -> List[Tuple[float, int]]:
+    """Bound the ratio of the search block against every block of `size` lines.
+
+    The bound is SequenceMatcher.quick_ratio(): the characters two texts share,
+    counted without order. ratio() only counts characters matched in order, so
+    it is never higher. The counts are updated as the block slides down a line.
+
+    Returns (bound, -start index) pairs.
+    """
+    wanted = Counter(search_block)
+    block = Counter("\n" * (size - 1))
+    for line in lines[:size]:
+        block.update(line)
+    length = len(search_block) + sum(block.values())
+
+    bounds = []
+    for start in range(len(lines) - size + 1):
+        if start:
+            block.subtract(lines[start - 1])
+            block.update(lines[start + size - 1])
+            length += len(lines[start + size - 1]) - len(lines[start - 1])
+        shared = sum(min(count, block[char]) for char, count in wanted.items())
+        bounds.append((2.0 * shared / length, -start))
+    return bounds
+
+
 def _find_best_match_with_diff(
     search_text: str, original_text: str
 ) -> Optional[Tuple[str, int, List[str]]]:
@@ -431,25 +460,30 @@ def _find_best_match_with_diff(
 
     original_lines = original_text.splitlines()
     search_len = len(search_lines)
+    search_block = "\n".join(search_lines)
 
+    # Look for the best matching block of the same length: the highest ratio
+    # above 0.7, and the first such block when several tie. Blocks are scored
+    # from the highest bound down, so the search can stop at the first block
+    # whose bound no longer beats the best (ratio, -start index) found.
     best_match = None
-    best_ratio = 0.0
+    best = (0.7, float("inf"))
     best_start_line = 0
 
-    # Look for the best matching block of the same length
-    for i in range(len(original_lines) - search_len + 1):
-        candidate_lines = original_lines[i : i + search_len]
-
-        # Calculate similarity for the entire block
+    for bound in sorted(
+        _block_ratio_bounds(search_block, original_lines, search_len), reverse=True
+    ):
+        if bound <= best:
+            break
+        start = -bound[1]
+        candidate_lines = original_lines[start : start + search_len]
         candidate_text = "\n".join(candidate_lines)
-        search_block = "\n".join(search_lines)
-
         ratio = difflib.SequenceMatcher(None, search_block, candidate_text).ratio()
 
-        if ratio > best_ratio and ratio > 0.7:  # Require >70% similarity
-            best_ratio = ratio
+        if (ratio, -start) > best:
+            best = (ratio, -start)
             best_match = candidate_lines
-            best_start_line = i + 1
+            best_start_line = start + 1
 
     if best_match is None:
         return None
