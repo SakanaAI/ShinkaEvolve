@@ -89,6 +89,10 @@ All notable changes to `shinka-evolve` are documented in this file.
 
 ### Fixed
 
+- Reject zero and negative `num_runs` in `run_shinka_eval` with `ValueError`
+  before loading the candidate or writing results in PR #243. Empty evaluations
+  no longer record a successful correctness verdict. Thanks to @sunghunkwag
+  for the fix and regression tests.
 - Keep prompt archive membership intact when an archived prompt reports fitness
   in PR #242. Avoid duplicate inserts that evicted another member and triggered
   a blocking database retry. Thanks to @ixchio for the fix and regression test.
