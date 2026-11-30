@@ -19,6 +19,11 @@ All notable changes to `shinka-evolve` are documented in this file.
 
 ### Changed
 
+- Speed up SEARCH-not-found hints in PR #244 by skipping candidate blocks
+  that cannot beat the best match. Thanks to @ixchio for the optimization
+  and regression tests.
+- Refresh the locked dependency versions in `uv.lock` through the weekly
+  `Lockfile Refresh` workflow in PR #246.
 - `shinka_visualize` listens on `127.0.0.1` by default in PR #228. Use `--host`
   to listen elsewhere; an SSH tunnel that reaches the server over the network
   (`-L 8888:compute-node:8888` through a login node) needs it. `--db` must name
