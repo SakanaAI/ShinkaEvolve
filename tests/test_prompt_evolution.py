@@ -298,6 +298,60 @@ class TestSystemPromptDatabase:
         samples = [memory_db.sample() for _ in range(10)]
         assert all(s is not None for s in samples)
 
+    @pytest.mark.parametrize("optimistic_prior", [True, False])
+    def test_ucb_returns_to_parent_after_failed_prompt_trials(
+        self, memory_db, optimistic_prior
+    ):
+        memory_db.config.use_optimistic_prior = optimistic_prior
+        parent = create_system_prompt("Parent")
+        memory_db.add(parent)
+        for _ in range(memory_db.config.min_programs_for_fitness):
+            memory_db.update_fitness(parent.id, percentile=1.0)
+
+        mutation = create_system_prompt("Mutation", parent_id=parent.id, generation=1)
+        memory_db.add(mutation)
+        selections = []
+        for _ in range(20):
+            prompt = memory_db.sample(epsilon=0.0)
+            selections.append(prompt.id)
+            correct = prompt.id == parent.id
+            memory_db.update_fitness(
+                prompt.id, percentile=float(correct), correct=correct
+            )
+
+        assert selections[0] == mutation.id
+        assert selections.count(parent.id) > selections.count(mutation.id)
+        failed = memory_db.get(mutation.id)
+        assert failed.program_count == selections.count(mutation.id)
+        assert failed.correct_program_count == 0
+        assert failed.program_scores == []
+
+    def test_ucb_explores_new_prompt_when_all_previous_trials_failed(self, memory_db):
+        parent = create_system_prompt("Parent")
+        memory_db.add(parent)
+        for _ in range(10):
+            memory_db.update_fitness(parent.id, percentile=0.0, correct=False)
+
+        mutation = create_system_prompt("Mutation", parent_id=parent.id, generation=1)
+        memory_db.add(mutation)
+        assert memory_db.sample(epsilon=0.0).id == mutation.id
+
+    def test_ucb_prior_uses_fitness_after_mixed_trials(self, memory_db):
+        memory_db.config.min_programs_for_fitness = 3
+        parent = create_system_prompt("Parent")
+        memory_db.add(parent)
+        memory_db.update_fitness(parent.id, percentile=1.0)
+        for _ in range(2):
+            memory_db.update_fitness(parent.id, percentile=0.0, correct=False)
+
+        mutation = create_system_prompt("Mutation", parent_id=parent.id, generation=1)
+        memory_db.add(mutation)
+
+        for _ in range(3):
+            selected = memory_db.sample(exploration_constant=0.1, epsilon=0.0)
+            assert selected is not None and selected.id == mutation.id
+            memory_db.update_fitness(mutation.id, percentile=0.0, correct=False)
+
     def test_get_best_prompt(self, memory_db):
         """Test getting the best prompt."""
         # Add prompts with different fitness
