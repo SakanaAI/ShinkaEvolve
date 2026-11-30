@@ -336,6 +336,22 @@ class TestSystemPromptDatabase:
         memory_db.add(mutation)
         assert memory_db.sample(epsilon=0.0).id == mutation.id
 
+    def test_ucb_prior_uses_fitness_after_mixed_trials(self, memory_db):
+        memory_db.config.min_programs_for_fitness = 3
+        parent = create_system_prompt("Parent")
+        memory_db.add(parent)
+        memory_db.update_fitness(parent.id, percentile=1.0)
+        for _ in range(2):
+            memory_db.update_fitness(parent.id, percentile=0.0, correct=False)
+
+        mutation = create_system_prompt("Mutation", parent_id=parent.id, generation=1)
+        memory_db.add(mutation)
+
+        for _ in range(3):
+            selected = memory_db.sample(exploration_constant=0.1, epsilon=0.0)
+            assert selected is not None and selected.id == mutation.id
+            memory_db.update_fitness(mutation.id, percentile=0.0, correct=False)
+
     def test_get_best_prompt(self, memory_db):
         """Test getting the best prompt."""
         # Add prompts with different fitness

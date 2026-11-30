@@ -761,7 +761,7 @@ class SystemPromptDatabase:
         # Use max observed fitness + exploration bonus as a bounded prior
         if use_optimistic:
             established_prompts = [
-                p for p in archive if p.correct_program_count >= min_programs
+                p for p in archive if p.program_count >= min_programs
             ]
             if established_prompts:
                 max_fitness = max(p.fitness for p in established_prompts)
