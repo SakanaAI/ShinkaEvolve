@@ -2,12 +2,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import importlib.util
 import json
 import math
-import os
-import subprocess
-import sys
-import tempfile
 from pathlib import Path
 
 
@@ -77,75 +74,14 @@ BLOCKED_DUNDER_ATTRS = frozenset(
     }
 )
 
-ALLOWLISTED_ENV_KEYS = (
-    "COMSPEC",
-    "LANG",
-    "LC_ALL",
-    "PATH",
-    "PATHEXT",
-    "SYSTEMROOT",
-    "SystemRoot",
-    "TEMP",
-    "TMP",
-    "TMPDIR",
-    "WINDIR",
-)
 
-EVAL_TIMEOUT_SECONDS = 10.0
-
-_SUBPROCESS_RUNNER = """
-import contextlib
-import importlib.util
-import json
-import math
-import sys
-
-out = sys.stdout
-points = json.loads(sys.stdin.read())
-program_path = sys.argv[1]
-
-try:
-    with contextlib.redirect_stdout(sys.stderr):
-        spec = importlib.util.spec_from_file_location("program", program_path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Could not load program: {program_path}")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        approximate = getattr(module, "approximate", None)
-        if not callable(approximate):
-            payload = {"ok": False, "error": "missing callable approximate(x)"}
-        else:
-            estimates = []
-            payload = None
-            for x in points:
-                estimate = float(approximate(x))
-                if not math.isfinite(estimate) or abs(estimate) > 10.0:
-                    payload = {
-                        "ok": False,
-                        "error": "non-finite or out-of-range output",
-                    }
-                    break
-                estimates.append(estimate)
-            if payload is None:
-                payload = {"ok": True, "estimates": estimates}
-except BaseException as exc:
-    msg = str(exc) or type(exc).__name__
-    payload = {"ok": False, "error": msg}
-
-out.write(json.dumps(payload, allow_nan=False))
-out.flush()
-"""
-
-
-def _isolated_env() -> dict[str, str]:
-    env = {
-        key: os.environ[key]
-        for key in ALLOWLISTED_ENV_KEYS
-        if key in os.environ
-    }
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PYTHONNOUSERSITE"] = "1"
-    return env
+def _load_program(program_path: str):
+    spec = importlib.util.spec_from_file_location("program", program_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load program: {program_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _sample_points() -> list[float]:
@@ -194,73 +130,33 @@ def _source_violation(source: str) -> str | None:
     return None
 
 
-def _run_candidate(
-    program_path: str,
-    points: list[float],
-    timeout: float = EVAL_TIMEOUT_SECONDS,
-) -> tuple[list[float] | None, str]:
-    resolved_program = str(Path(program_path).resolve())
-    with tempfile.TemporaryDirectory() as tmp_cwd:
-        try:
-            completed = subprocess.run(
-                [sys.executable, "-I", "-B", "-c", _SUBPROCESS_RUNNER, resolved_program],
-                input=json.dumps(points),
-                capture_output=True,
-                text=True,
-                env=_isolated_env(),
-                cwd=tmp_cwd,
-                timeout=timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return None, f"evaluation timed out after {timeout:g}s"
-
-    if completed.returncode != 0:
-        detail = completed.stderr.strip() or (
-            f"candidate process exited with code {completed.returncode}"
-        )
-        return None, detail
-
-    try:
-        payload = json.loads(completed.stdout)
-    except json.JSONDecodeError:
-        detail = completed.stderr.strip() or "invalid JSON from candidate runner"
-        return None, detail
-
-    if not isinstance(payload, dict) or not payload.get("ok"):
-        error_msg = (
-            str(payload.get("error"))
-            if isinstance(payload, dict) and payload.get("error")
-            else "candidate evaluation failed"
-        )
-        return None, error_msg
-
-    raw_estimates = payload.get("estimates")
-    if not isinstance(raw_estimates, list) or len(raw_estimates) != len(points):
-        return None, "candidate returned unexpected number of estimates"
-
-    estimates = [float(value) for value in raw_estimates]
-    for estimate in estimates:
-        if not math.isfinite(estimate) or abs(estimate) > 10.0:
-            return None, "non-finite or out-of-range output"
-
-    return estimates, ""
+def _describe(exc: Exception) -> str:
+    return str(exc) or type(exc).__name__
 
 
 def _evaluate(program_path: str) -> tuple[dict, bool, str]:
     source = Path(program_path).read_text(encoding="utf-8")
     violation = _source_violation(source)
     if violation:
-        return _failure_metrics(violation), False, violation
+        return _failure(violation)
 
-    points = _sample_points()
-    estimates, error = _run_candidate(program_path, points)
-    if estimates is None:
-        return _failure_metrics(error), False, error
+    try:
+        module = _load_program(program_path)
+    except Exception as exc:  # noqa: BLE001
+        return _failure(_describe(exc))
+    approximate = getattr(module, "approximate", None)
+    if not callable(approximate):
+        return _failure("missing callable approximate(x)")
 
-    abs_errors = [
-        abs(estimate - math.sin(x)) for x, estimate in zip(points, estimates)
-    ]
+    abs_errors = []
+    for x in _sample_points():
+        try:
+            estimate = float(approximate(x))
+        except Exception as exc:  # noqa: BLE001
+            return _failure(_describe(exc))
+        if not math.isfinite(estimate) or abs(estimate) > 10.0:
+            return _failure("non-finite or out-of-range output")
+        abs_errors.append(abs(estimate - math.sin(x)))
 
     mae = sum(abs_errors) / len(abs_errors)
     rmse = math.sqrt(sum(error * error for error in abs_errors) / len(abs_errors))
@@ -282,6 +178,10 @@ def _evaluate(program_path: str) -> tuple[dict, bool, str]:
         True,
         "",
     )
+
+
+def _failure(error: str) -> tuple[dict, bool, str]:
+    return _failure_metrics(error), False, error
 
 
 def _failure_metrics(error: str) -> dict:

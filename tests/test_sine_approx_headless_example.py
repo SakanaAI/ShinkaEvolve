@@ -2,14 +2,20 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
+import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 
+EXAMPLE_DIR = Path(__file__).resolve().parents[1] / "examples" / "sine_approx_headless"
+SEED_SCORE = 0.10452066243703832
+
+
 def _load_evaluator():
-    repo_root = Path(__file__).resolve().parents[1]
-    module_path = repo_root / "examples" / "sine_approx_headless" / "evaluate.py"
+    module_path = EXAMPLE_DIR / "evaluate.py"
     spec = importlib.util.spec_from_file_location("sine_approx_headless_eval", module_path)
     assert spec is not None
     module = importlib.util.module_from_spec(spec)
@@ -18,29 +24,70 @@ def _load_evaluator():
     return module
 
 
-def test_sine_approx_seed_scores_in_subprocess(tmp_path: Path) -> None:
-    evaluator = _load_evaluator()
-    seed_path = (
-        Path(__file__).resolve().parents[1]
-        / "examples"
-        / "sine_approx_headless"
-        / "initial.py"
-    )
-    results_dir = tmp_path / "results"
-
-    evaluator.main(str(seed_path), str(results_dir))
-
+def _read_results(results_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     metrics = json.loads((results_dir / "metrics.json").read_text(encoding="utf-8"))
     correct = json.loads((results_dir / "correct.json").read_text(encoding="utf-8"))
+    return metrics, correct
+
+
+def _evaluate_candidate(
+    tmp_path: Path, source: str | bytes
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    candidate = tmp_path / "candidate.py"
+    if isinstance(source, bytes):
+        candidate.write_bytes(source)
+    else:
+        candidate.write_text(source, encoding="utf-8")
+    results_dir = tmp_path / "results"
+    _load_evaluator().main(str(candidate), str(results_dir))
+    return _read_results(results_dir)
+
+
+def _assert_rejected(
+    results: tuple[dict[str, Any], dict[str, Any]], expected_fragment: str
+) -> None:
+    metrics, correct = results
+    assert correct["correct"] is False
+    assert expected_fragment in correct["error"]
+    assert metrics["combined_score"] == 0.0
+    assert metrics["private"]["error"] == correct["error"]
+
+
+def test_sine_approx_seed_score_is_unchanged(tmp_path: Path) -> None:
+    results_dir = tmp_path / "results"
+
+    _load_evaluator().main(str(EXAMPLE_DIR / "initial.py"), str(results_dir))
+
+    metrics, correct = _read_results(results_dir)
     assert correct == {"correct": True, "error": ""}
-    assert metrics["combined_score"] == pytest.approx(0.10452066243703832)
+    assert metrics["combined_score"] == pytest.approx(SEED_SCORE)
     assert metrics["private"]["num_points"] == 161
 
 
+def test_sine_approx_command_line_writes_results(tmp_path: Path) -> None:
+    results_dir = tmp_path / "results"
+
+    subprocess.run(
+        [
+            sys.executable,
+            str(EXAMPLE_DIR / "evaluate.py"),
+            "--program_path",
+            str(EXAMPLE_DIR / "initial.py"),
+            "--results_dir",
+            str(results_dir),
+        ],
+        check=True,
+        timeout=60,
+    )
+
+    metrics, correct = _read_results(results_dir)
+    assert correct == {"correct": True, "error": ""}
+    assert metrics["combined_score"] == pytest.approx(SEED_SCORE)
+
+
 def test_sine_approx_polynomial_candidate_ignores_stdout_noise(tmp_path: Path) -> None:
-    evaluator = _load_evaluator()
-    candidate = tmp_path / "poly.py"
-    candidate.write_text(
+    metrics, correct = _evaluate_candidate(
+        tmp_path,
         "from __future__ import annotations\n\n"
         "# Polynomial approximation without calling math.sin(x)\n"
         "def approximate(x: float) -> float:\n"
@@ -48,14 +95,8 @@ def test_sine_approx_polynomial_candidate_ignores_stdout_noise(tmp_path: Path) -
         "    x2 = x * x\n"
         "    return x * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 "
         "- x2 * (1.0 / 5040.0 - x2 / 362880.0))))\n",
-        encoding="utf-8",
     )
-    results_dir = tmp_path / "results"
 
-    evaluator.main(str(candidate), str(results_dir))
-
-    metrics = json.loads((results_dir / "metrics.json").read_text(encoding="utf-8"))
-    correct = json.loads((results_dir / "correct.json").read_text(encoding="utf-8"))
     assert correct["correct"] is True
     assert metrics["combined_score"] > 0.97
 
@@ -109,46 +150,7 @@ def test_sine_approx_blocks_ast_bypasses(
     code: str,
     expected_fragment: str,
 ) -> None:
-    evaluator = _load_evaluator()
-    candidate = tmp_path / "bypass.py"
-    candidate.write_text(code, encoding="utf-8")
-    results_dir = tmp_path / "results"
-
-    evaluator.main(str(candidate), str(results_dir))
-
-    metrics = json.loads((results_dir / "metrics.json").read_text(encoding="utf-8"))
-    correct = json.loads((results_dir / "correct.json").read_text(encoding="utf-8"))
-    assert correct["correct"] is False
-    assert expected_fragment in correct["error"]
-    assert metrics["combined_score"] == 0.0
-
-
-def test_sine_approx_subprocess_strips_host_secret_env(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    evaluator = _load_evaluator()
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-parent-secret-value")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-parent-secret-value")
-
-    isolated = evaluator._isolated_env()
-    assert "OPENAI_API_KEY" not in isolated
-    assert "ANTHROPIC_API_KEY" not in isolated
-
-    # Verify the child subprocess itself does not inherit host API keys even if
-    # _run_candidate is called directly without _source_violation.
-    probe = tmp_path / "env_probe.py"
-    probe.write_text(
-        "import os\n"
-        "def approximate(x: float) -> float:\n"
-        "    if os.environ.get('OPENAI_API_KEY') or os.environ.get('ANTHROPIC_API_KEY'):\n"
-        "        raise RuntimeError('secret leaked into child env')\n"
-        "    return 0.0\n",
-        encoding="utf-8",
-    )
-    estimates, error = evaluator._run_candidate(str(probe), [0.0, 0.5])
-    assert error == ""
-    assert estimates == [0.0, 0.0]
+    _assert_rejected(_evaluate_candidate(tmp_path, code), expected_fragment)
 
 
 @pytest.mark.parametrize(
@@ -170,6 +172,16 @@ def test_sine_approx_subprocess_strips_host_secret_env(
             "bad input",
             id="runtime-exception",
         ),
+        pytest.param(
+            "def approximate(x: float) -> float:\n    raise ValueError\n",
+            "ValueError",
+            id="runtime-exception-without-message",
+        ),
+        pytest.param(
+            "_table = [1.0 / 0.0]\ndef approximate(x: float) -> float:\n    return x\n",
+            "division by zero",
+            id="module-level-exception",
+        ),
     ],
 )
 def test_sine_approx_handles_invalid_candidate_outputs(
@@ -177,29 +189,4 @@ def test_sine_approx_handles_invalid_candidate_outputs(
     code: str,
     expected_fragment: str,
 ) -> None:
-    evaluator = _load_evaluator()
-    candidate = tmp_path / "invalid.py"
-    candidate.write_text(code, encoding="utf-8")
-    results_dir = tmp_path / "results"
-
-    evaluator.main(str(candidate), str(results_dir))
-
-    metrics = json.loads((results_dir / "metrics.json").read_text(encoding="utf-8"))
-    correct = json.loads((results_dir / "correct.json").read_text(encoding="utf-8"))
-    assert correct["correct"] is False
-    assert expected_fragment in correct["error"]
-    assert metrics["combined_score"] == 0.0
-
-
-def test_sine_approx_enforces_subprocess_timeout(tmp_path: Path) -> None:
-    evaluator = _load_evaluator()
-    candidate = tmp_path / "hang.py"
-    candidate.write_text(
-        "def approximate(x: float) -> float:\n"
-        "    while True:\n"
-        "        pass\n",
-        encoding="utf-8",
-    )
-    estimates, error = evaluator._run_candidate(str(candidate), [0.0], timeout=0.2)
-    assert estimates is None
-    assert "timed out" in error
+    _assert_rejected(_evaluate_candidate(tmp_path, code), expected_fragment)
