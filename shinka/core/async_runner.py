@@ -1946,16 +1946,16 @@ class ShinkaEvolveRunner:
         Update the fitness of a prompt based on program performance.
 
         Uses percentile-based fitness which is scale-invariant and automatically
-        adjusts for performance saturation. A prompt's fitness represents the
-        average percentile rank of programs generated with it.
+        adjusts for performance saturation. A prompt's fitness is the mean
+        percentile rank over all its trials, where a failed trial counts as 0.
 
         Args:
             prompt_id: ID of the prompt used to generate the program
             program_id: ID of the generated program
             program_score: The absolute score of the program (combined_score)
             improvement: Score improvement (child_score - parent_score), kept for logging
-            correct: Whether the program was correct. Only correct programs
-                     contribute to fitness calculation.
+            correct: Whether the program was correct. An incorrect program
+                     adds no percentile and lowers the fitness.
         """
         if not prompt_id or not self.prompt_db:
             return

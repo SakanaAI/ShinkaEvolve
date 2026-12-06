@@ -111,8 +111,8 @@ class TestSystemPromptDataclass:
         assert abs(prompt.fitness - 0.5333) < 0.01  # (0.5 + 0.8 + 0.3) / 3
         assert prompt.program_scores == [0.75, 0.95, 0.4]
 
-    def test_update_fitness_correct_only(self):
-        """Test that only correct programs contribute to fitness."""
+    def test_update_fitness_counts_a_failed_trial_as_zero(self):
+        """A failed trial adds no score and lowers the mean over all trials."""
         prompt = create_system_prompt(
             prompt_text="Test",
             generation=0,
@@ -126,12 +126,20 @@ class TestSystemPromptDataclass:
         assert prompt.fitness == 0.8
         assert prompt.program_scores == [0.9]
 
-        # Add an incorrect program - should not affect fitness or scores
-        prompt.update_fitness(percentile=0.0, correct=False, program_score=0.1)
+        # An incorrect program is a trial at percentile 0, whatever is passed in
+        prompt.update_fitness(percentile=0.7, correct=False, program_score=0.1)
         assert prompt.program_count == 2
         assert prompt.correct_program_count == 1  # Still 1
-        assert prompt.fitness == 0.8  # Unchanged
+        assert prompt.total_percentile == 0.8
+        assert prompt.fitness == 0.4  # 0.8 / 2
         assert prompt.program_scores == [0.9]  # No new score added
+
+    def test_update_fitness_is_zero_while_every_trial_failed(self):
+        prompt = create_system_prompt(prompt_text="Test")
+        for _ in range(3):
+            prompt.update_fitness(percentile=0.0, correct=False)
+        assert prompt.program_count == 3
+        assert prompt.fitness == 0.0
 
 
 class TestSystemPromptDatabase:
@@ -389,6 +397,75 @@ class TestSystemPromptDatabase:
             selections.add(selected.id)
 
         assert selections == {parent.id, mutation.id}
+
+    def test_failed_trials_lower_stored_fitness(self, memory_db):
+        prompt = create_system_prompt("Prompt")
+        memory_db.add(prompt)
+        memory_db.update_fitness(prompt.id, percentile=0.9, program_score=2.0)
+        for _ in range(3):
+            memory_db.update_fitness(prompt.id, percentile=0.0, correct=False)
+
+        stored = memory_db.get(prompt.id)
+        assert stored.program_count == 4
+        assert stored.correct_program_count == 1
+        assert stored.total_percentile == pytest.approx(0.9)
+        assert stored.fitness == pytest.approx(0.9 / 4)
+        assert stored.program_scores == [2.0]
+
+    def test_stored_fitness_matches_the_dataclass_rule(self, memory_db):
+        prompt = create_system_prompt("Prompt")
+        memory_db.add(prompt)
+        local = create_system_prompt("Prompt")
+        trials = [(0.9, True), (0.0, False), (0.4, True), (0.0, False), (0.0, False)]
+        for percentile, correct in trials:
+            memory_db.update_fitness(prompt.id, percentile=percentile, correct=correct)
+            local.update_fitness(percentile=percentile, correct=correct)
+            assert memory_db.get(prompt.id).fitness == pytest.approx(local.fitness)
+        assert local.fitness == pytest.approx(1.3 / 5)
+
+    def test_one_early_success_does_not_outweigh_later_failures(self, memory_db):
+        lucky = create_system_prompt("Lucky")
+        steady = create_system_prompt("Steady")
+        memory_db.add(lucky)
+        memory_db.add(steady)
+        memory_db.update_fitness(lucky.id, percentile=0.95)
+        for _ in range(memory_db.config.min_programs_for_fitness):
+            memory_db.update_fitness(steady.id, percentile=0.6)
+
+        selections = []
+        for _ in range(300):
+            selected = memory_db.sample(epsilon=0.0)
+            selections.append(selected.id)
+            if selected.id == lucky.id:
+                memory_db.update_fitness(lucky.id, percentile=0.0, correct=False)
+            else:
+                memory_db.update_fitness(steady.id, percentile=0.6)
+
+        assert selections.count(steady.id) > 0.8 * len(selections)
+        assert memory_db.get(lucky.id).fitness < memory_db.get(steady.id).fitness
+
+    def test_recompute_averages_over_all_trials(self, memory_db):
+        prompt = create_system_prompt("Prompt")
+        memory_db.add(prompt)
+        memory_db.update_fitness(
+            prompt.id, percentile=0.5, program_id="best", program_score=3.0
+        )
+        memory_db.update_fitness(
+            prompt.id, percentile=0.5, program_id="middle", program_score=2.0
+        )
+        for failed in ("failed-1", "failed-2"):
+            memory_db.update_fitness(
+                prompt.id, percentile=0.0, program_id=failed, correct=False
+            )
+
+        # "best" beats both other correct programs, "middle" beats one of two.
+        memory_db.recompute_all_percentiles(
+            [1.0, 2.0, 3.0], {"best": 3.0, "middle": 2.0, "other": 1.0}
+        )
+
+        stored = memory_db.get(prompt.id)
+        assert stored.total_percentile == pytest.approx(1.5)
+        assert stored.fitness == pytest.approx(1.5 / 4)
 
     def test_get_best_prompt(self, memory_db):
         """Test getting the best prompt."""

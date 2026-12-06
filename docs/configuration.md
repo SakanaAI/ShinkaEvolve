@@ -87,8 +87,10 @@ Concurrency is configured on `ShinkaEvolveRunner`, not on `EvolutionConfig`.
 
 Each evaluated program counts as a trial when the prompt sampler computes its
 exploration bonus. A prompt that repeatedly generates incorrect programs uses up
-its initial exploration allowance. Prompt fitness is the mean percentile of
-its correct programs, or zero until it produces one.
+its initial exploration allowance. Prompt fitness is the mean percentile over
+all trials of the prompt, where a trial that gives no correct program counts as
+zero. A prompt with one strong program and many failures therefore ranks below
+a prompt that is steadily good.
 
 Resuming prompt evolution reuses stored prompts, including when only the
 initial generation-zero prompt exists. Existing IDs and fitness data are retained.

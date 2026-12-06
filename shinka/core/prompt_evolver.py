@@ -111,8 +111,9 @@ class SystemPromptSampler:
     (under-sampled prompts) using the formula:
         UCB = fitness + c * sqrt(log(N) / n)
 
-    N counts evaluated programs across the archive and n counts those for
-    this prompt. Fitness is the mean percentile of its correct programs.
+    N counts trials across the archive and n counts those of this prompt.
+    Fitness is the mean percentile over the prompt's trials; a trial that
+    gives no correct program counts as 0.
 
     The exploration constant (c) controls exploration vs exploitation:
     - Higher c: more exploration of under-sampled prompts
