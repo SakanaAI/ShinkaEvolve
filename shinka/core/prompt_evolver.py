@@ -109,7 +109,10 @@ class SystemPromptSampler:
 
     UCB balances exploitation (high-fitness prompts) with exploration
     (under-sampled prompts) using the formula:
-        UCB = avg_improvement + c * sqrt(log(N) / n)
+        UCB = fitness + c * sqrt(log(N) / n)
+
+    N counts evaluated programs across the archive and n counts those for
+    this prompt. Fitness is the mean percentile of its correct programs.
 
     The exploration constant (c) controls exploration vs exploitation:
     - Higher c: more exploration of under-sampled prompts
@@ -132,7 +135,9 @@ class SystemPromptSampler:
         Args:
             prompt_db: The SystemPromptDatabase to sample from
             exploration_constant: UCB exploration constant (c)
-            min_programs_for_fitness: Min correct programs before using fitness
+            min_programs_for_fitness: Not used by sample(). The threshold comes
+                from SystemPromptConfig.min_programs_for_fitness and counts
+                evaluated programs, including failures
             epsilon: Probability of random uniform sampling (0.0 to 1.0)
         """
         self.prompt_db = prompt_db
