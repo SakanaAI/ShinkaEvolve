@@ -46,6 +46,89 @@ def _code_section_block(section: str, fence_tags: tuple[str, ...]) -> Optional[s
     return body[: closing.start()].strip() if closing else None
 
 
+def _line_start(text: str, index: int) -> int:
+    return text.rfind("\n", 0, index) + 1
+
+
+def _line_end(text: str, index: int) -> int:
+    newline = text.find("\n", index)
+    return len(text) if newline == -1 else newline + 1
+
+
+def _without_markers(text: str) -> str:
+    """Take the EVOLVE markers out of text, and the lines holding only them."""
+    kept = []
+    for line in text.splitlines(keepends=True):
+        rest = EVOLVE_END.sub("", EVOLVE_START.sub("", line))
+        if rest == line:
+            kept.append(line)
+        elif rest.strip():
+            kept.append(rest.rstrip() + line[len(line.rstrip("\r\n")) :])
+    return "".join(kept)
+
+
+def _region_with_code_outside_markers(
+    original: str,
+    region: tuple[int, int],
+    patch_code: str,
+    patch_region: tuple[int, int],
+) -> Optional[str]:
+    """Region content for a rewrite whose EVOLVE markers moved inward.
+
+    Models sometimes move the markers of a full rewrite, for example below
+    the imports or into a function body. Text before the rewrite's START
+    line beyond the original's fixed header, and text after its END line
+    ahead of the original's fixed footer, is then code the model wrote for
+    the editable region. Returns None when there is no such text.
+    """
+    start, end = region
+    patch_start, patch_end = patch_region
+    header = original[: _line_start(original, start)]
+    footer = original[_line_end(original, end) :]
+    before = patch_code[: _line_start(patch_code, patch_start)]
+    after = patch_code[_line_end(patch_code, patch_end) :]
+
+    moved_before = before[len(header) :] if before.startswith(header) else ""
+    moved_after = ""
+    for fixed in (footer, footer.rstrip("\r\n")):
+        cut = len(after) - len(fixed)
+        # The footer has to start a line of the rewrite: a footer of `main()`
+        # is not the end of `    main()` or of `x = domain()`.
+        if after.endswith(fixed) and (not fixed or _line_start(after, cut) == cut):
+            moved_after = after[:cut]
+            break
+    # A rewrite that repeats a marker (the original START on line 1 and
+    # another below the imports) has the spare one in the moved text.
+    moved_before = _without_markers(moved_before)
+    moved_after = _without_markers(moved_after)
+    if not (moved_before.strip() or moved_after.strip()):
+        return None
+
+    # What stands in front of each END marker on its line: the indentation,
+    # a statement the marker trails, or a comment opener EVOLVE_END does not
+    # know (`/* EVOLVE-BLOCK-END */`). Between two markers on one line there
+    # is only what START's comment holds.
+    end_line = _line_start(patch_code, patch_end)
+    rewrite_lead = patch_code[end_line:patch_end] if end_line >= patch_start else ""
+    original_lead = original[_line_start(original, end) : end]
+    if rewrite_lead.strip():
+        # The rewrite's END line stays one line, as it does when the markers
+        # did not move, so code after it has no place in front of the marker.
+        if moved_after.strip():
+            return None
+        moved_after = ""
+    # Indentation is the original's; anything more is the rewrite's, since
+    # the original's is part of the region being replaced.
+    plain = not (rewrite_lead.strip() or original_lead.strip())
+    end_lead = original_lead if plain else rewrite_lead
+
+    inside = patch_code[_line_end(patch_code, patch_start) : end_line]
+    body = moved_before + inside + moved_after
+    if not body.endswith("\n"):
+        body += "\n"
+    return original[start : _line_end(original, start)] + body + end_lead
+
+
 def apply_full_patch(
     patch_str: str,
     original_str: Optional[str] = None,
@@ -155,6 +238,16 @@ def apply_full_patch(
                 if i < len(patch_mutable_ranges):
                     patch_start, patch_end = patch_mutable_ranges[i]
                     replacement_content = patch_code[patch_start:patch_end]
+                    if len(mutable_ranges) == len(patch_mutable_ranges) == 1:
+                        replacement_content = (
+                            _region_with_code_outside_markers(
+                                original,
+                                (start, end),
+                                patch_code,
+                                (patch_start, patch_end),
+                            )
+                            or replacement_content
+                        )
                 else:
                     # Not enough mutable regions in patch, keep original
                     replacement_content = original[start:end]
