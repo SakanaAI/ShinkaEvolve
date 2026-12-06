@@ -251,3 +251,38 @@ def test_block_comment_markers_keep_their_comment_opener():
         1,
         None,
     )
+
+
+REPEATED = {
+    "start marker kept on line 1 and added below the imports": (
+        PY.replace(
+            "import math\n\n\n", "import math\n\n\n# EVOLVE-BLOCK-START\n"
+        ).replace("return x / 2", "return math.sqrt(x) / 2"),
+        PY.replace("return x / 2", "return math.sqrt(x) / 2"),
+    ),
+    "end marker before a helper and after it": (
+        PY.replace(
+            "    return x / 2\n",
+            "    return half(x)\n"
+            "# EVOLVE-BLOCK-END\n\n\n"
+            "def half(x):\n"
+            "    return x / 2\n",
+        ),
+        PY.replace(
+            "    return x / 2\n",
+            "    return half(x)\n\n\ndef half(x):\n    return x / 2\n",
+        ),
+    ),
+    "spare start marker trailing a statement": (
+        PY.replace(
+            "# EVOLVE-BLOCK-START\nimport math\n\n\n",
+            "import math  # EVOLVE-BLOCK-START\n\n\n# EVOLVE-BLOCK-START\n",
+        ).replace("return x / 2", "return math.sqrt(x) / 2"),
+        PY.replace("return x / 2", "return math.sqrt(x) / 2"),
+    ),
+}
+
+
+@pytest.mark.parametrize(("code", "expected"), REPEATED.values(), ids=REPEATED)
+def test_repeated_marker_is_not_copied_into_the_region(code, expected):
+    assert _apply(code, PY, "python") == (expected, 1, None)

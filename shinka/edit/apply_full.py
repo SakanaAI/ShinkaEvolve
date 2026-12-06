@@ -55,6 +55,18 @@ def _line_end(text: str, index: int) -> int:
     return len(text) if newline == -1 else newline + 1
 
 
+def _without_markers(text: str) -> str:
+    """Take the EVOLVE markers out of text, and the lines holding only them."""
+    kept = []
+    for line in text.splitlines(keepends=True):
+        rest = EVOLVE_END.sub("", EVOLVE_START.sub("", line))
+        if rest == line:
+            kept.append(line)
+        elif rest.strip():
+            kept.append(rest.rstrip() + line[len(line.rstrip("\r\n")) :])
+    return "".join(kept)
+
+
 def _region_with_code_outside_markers(
     original: str,
     region: tuple[int, int],
@@ -85,6 +97,10 @@ def _region_with_code_outside_markers(
         if after.endswith(fixed) and (not fixed or _line_start(after, cut) == cut):
             moved_after = after[:cut]
             break
+    # A rewrite that repeats a marker (the original START on line 1 and
+    # another below the imports) has the spare one in the moved text.
+    moved_before = _without_markers(moved_before)
+    moved_after = _without_markers(moved_after)
     if not (moved_before.strip() or moved_after.strip()):
         return None
 
