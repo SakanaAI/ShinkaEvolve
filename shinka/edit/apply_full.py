@@ -79,8 +79,11 @@ def _region_with_code_outside_markers(
     moved_before = before[len(header) :] if before.startswith(header) else ""
     moved_after = ""
     for fixed in (footer, footer.rstrip("\r\n")):
-        if after.endswith(fixed):
-            moved_after = after[: len(after) - len(fixed)]
+        cut = len(after) - len(fixed)
+        # The footer has to start a line of the rewrite: a footer of `main()`
+        # is not the end of `    main()` or of `x = domain()`.
+        if after.endswith(fixed) and (not fixed or _line_start(after, cut) == cut):
+            moved_after = after[:cut]
             break
     if not (moved_before.strip() or moved_after.strip()):
         return None

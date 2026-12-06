@@ -119,3 +119,43 @@ def test_changed_fixed_header_is_not_read_as_moved_code():
     assert error is None
     assert num_applied == 1
     assert updated == GO.replace("return 1", "return twice(1)")
+
+
+CALLS_MAIN = (
+    "# EVOLVE-BLOCK-START\n"
+    "def solve():\n"
+    "    return 1\n"
+    "# EVOLVE-BLOCK-END\n"
+    "main()\n"
+)
+
+
+@pytest.mark.parametrize(
+    "rewritten_footer",
+    ["if __name__ == '__main__':\n    main()\n", "result = domain()\n"],
+    ids=["footer indented under a new line", "footer ends a longer name"],
+)
+def test_footer_found_inside_a_line_is_not_cut_out_of_it(rewritten_footer):
+    code = CALLS_MAIN.replace("return 1", "return 2").replace(
+        "main()\n", rewritten_footer
+    )
+
+    assert _apply(code, CALLS_MAIN, "python") == (
+        CALLS_MAIN.replace("return 1", "return 2"),
+        1,
+        None,
+    )
+
+
+def test_code_above_start_is_kept_when_the_footer_was_changed():
+    code = "import math\n" + CALLS_MAIN.replace("return 1", "return math.pi").replace(
+        "main()\n", "if __name__ == '__main__':\n    main()\n"
+    )
+
+    assert _apply(code, CALLS_MAIN, "python") == (
+        CALLS_MAIN.replace("def solve", "import math\ndef solve").replace(
+            "return 1", "return math.pi"
+        ),
+        1,
+        None,
+    )
