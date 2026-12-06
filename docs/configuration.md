@@ -86,15 +86,16 @@ Concurrency is configured on `ShinkaEvolveRunner`, not on `EvolutionConfig`.
 | `prompt_percentile_recompute_interval` | `int` | `20` | Generations between prompt percentile recomputations. |
 
 Each evaluated program counts as a trial when the prompt sampler computes its
-exploration bonus. So does a patch request whose answer gives no program: no
-code could be extracted from it, or its patch did not apply. A request that
-fails for another reason (an unreachable endpoint, the output token limit, a
-novelty rejection) is not a trial. A prompt that repeatedly generates incorrect
-programs or unusable answers uses up its initial exploration allowance. Prompt
-fitness is the mean percentile over
-all trials of the prompt, where a trial that gives no correct program counts as
-zero. A prompt with one strong program and many failures therefore ranks below
-a prompt that is steadily good.
+exploration bonus. So does a patch request whose answer gives no program: the
+reply was empty, no code could be extracted from it, or its patch did not
+apply. A request that fails for another reason (an unreachable endpoint, the
+output token limit, a novelty rejection) is not a trial. A prompt that
+repeatedly generates incorrect programs or unusable answers uses up its initial
+exploration allowance.
+
+Prompt fitness is the mean percentile over all trials of the prompt, where a
+trial that gives no correct program counts as zero. A prompt with one strong
+program and many failures therefore ranks below a prompt that is steadily good.
 
 Resuming prompt evolution reuses stored prompts, including when only the
 initial generation-zero prompt exists. Existing IDs and fitness data are retained.
