@@ -88,17 +88,29 @@ def _region_with_code_outside_markers(
     if not (moved_before.strip() or moved_after.strip()):
         return None
 
-    inside = patch_code[
-        _line_end(patch_code, patch_start) : _line_start(patch_code, patch_end)
-    ]
+    # What stands in front of each END marker on its line: the indentation,
+    # a statement the marker trails, or a comment opener EVOLVE_END does not
+    # know (`/* EVOLVE-BLOCK-END */`). Between two markers on one line there
+    # is only what START's comment holds.
+    end_line = _line_start(patch_code, patch_end)
+    rewrite_lead = patch_code[end_line:patch_end] if end_line >= patch_start else ""
+    original_lead = original[_line_start(original, end) : end]
+    if rewrite_lead.strip():
+        # The rewrite's END line stays one line, as it does when the markers
+        # did not move, so code after it has no place in front of the marker.
+        if moved_after.strip():
+            return None
+        moved_after = ""
+    # Indentation is the original's; anything more is the rewrite's, since
+    # the original's is part of the region being replaced.
+    plain = not (rewrite_lead.strip() or original_lead.strip())
+    end_lead = original_lead if plain else rewrite_lead
+
+    inside = patch_code[_line_end(patch_code, patch_start) : end_line]
     body = moved_before + inside + moved_after
     if not body.endswith("\n"):
         body += "\n"
-    return (
-        original[start : _line_end(original, start)]
-        + body
-        + original[_line_start(original, end) : end]
-    )
+    return original[start : _line_end(original, start)] + body + end_lead
 
 
 def apply_full_patch(

@@ -122,11 +122,7 @@ def test_changed_fixed_header_is_not_read_as_moved_code():
 
 
 CALLS_MAIN = (
-    "# EVOLVE-BLOCK-START\n"
-    "def solve():\n"
-    "    return 1\n"
-    "# EVOLVE-BLOCK-END\n"
-    "main()\n"
+    "# EVOLVE-BLOCK-START\ndef solve():\n    return 1\n# EVOLVE-BLOCK-END\nmain()\n"
 )
 
 
@@ -156,6 +152,102 @@ def test_code_above_start_is_kept_when_the_footer_was_changed():
         CALLS_MAIN.replace("def solve", "import math\ndef solve").replace(
             "return 1", "return math.pi"
         ),
+        1,
+        None,
+    )
+
+
+SCALED = (
+    "import math\n"
+    "# EVOLVE-BLOCK-START\n"
+    "def radius(x):\n"
+    "    return x / 2\n"
+    "# EVOLVE-BLOCK-END\n\n\n"
+    "def run():\n"
+    "    return radius(1.0)\n"
+)
+SCALED_REWRITE = SCALED.replace("import math\n", "import math\nK = 3\n").replace(
+    "return x / 2", "return x / K"
+)
+SCALED_EXPECTED = SCALED.replace("def radius", "K = 3\ndef radius").replace(
+    "return x / 2", "return x / K"
+)
+
+
+TRAILED_END = "    y = x / K\n    return y  # EVOLVE-BLOCK-END\n"
+
+
+def test_statement_on_the_rewrites_end_marker_line_is_kept():
+    code = SCALED_REWRITE.replace("    return x / K\n# EVOLVE-BLOCK-END\n", TRAILED_END)
+
+    assert _apply(code, SCALED, "python") == (
+        SCALED_EXPECTED.replace("    return x / K\n# EVOLVE-BLOCK-END\n", TRAILED_END),
+        1,
+        None,
+    )
+
+
+def test_statement_on_the_rewrites_end_marker_line_is_not_reordered():
+    code = SCALED_REWRITE.replace(
+        "    return x / K\n# EVOLVE-BLOCK-END\n",
+        TRAILED_END + "\n\ndef half(x):\n    return x / 2\n",
+    )
+
+    assert _apply(code, SCALED, "python") == (
+        SCALED.replace("    return x / 2\n# EVOLVE-BLOCK-END\n", TRAILED_END),
+        1,
+        None,
+    )
+
+
+def test_statement_on_the_originals_end_marker_line_is_replaced():
+    original = SCALED.replace(
+        "    return x / 2\n# EVOLVE-BLOCK-END\n",
+        "    return x / 2  # EVOLVE-BLOCK-END\n",
+    )
+    code = SCALED_REWRITE.replace(
+        "\n\ndef run", "def third(x):\n    return x / 3\n\n\ndef run"
+    )
+
+    assert _apply(code, original, "python") == (
+        SCALED_EXPECTED.replace(
+            "# EVOLVE-BLOCK-END\n",
+            "def third(x):\n    return x / 3\n# EVOLVE-BLOCK-END\n",
+        ),
+        1,
+        None,
+    )
+
+
+def test_text_between_markers_on_one_line_is_not_code():
+    code = SCALED_REWRITE.replace(
+        "# EVOLVE-BLOCK-START\ndef radius(x):\n    return x / K\n# EVOLVE-BLOCK-END\n",
+        "def radius(x):\n"
+        "    return x / K\n"
+        "# EVOLVE-BLOCK-START pass # EVOLVE-BLOCK-END\n",
+    )
+
+    assert _apply(code, SCALED, "python") == (SCALED_EXPECTED, 1, None)
+
+
+def test_block_comment_markers_keep_their_comment_opener():
+    original = (
+        "#include <cmath>\n\n"
+        "/* EVOLVE-BLOCK-START */\n"
+        "double radius(double x) { return x / 2; }\n"
+        "/* EVOLVE-BLOCK-END */\n\n"
+        "int main() { return radius(1.0) > 0 ? 0 : 1; }\n"
+    )
+    code = original.replace(
+        "/* EVOLVE-BLOCK-START */\n",
+        "static const double K = 3;\n\n/* EVOLVE-BLOCK-START */\n",
+    ).replace("x / 2", "std::sqrt(x) / K")
+
+    assert _apply(code, original, "cpp") == (
+        original.replace(
+            "/* EVOLVE-BLOCK-START */\n",
+            "/* EVOLVE-BLOCK-START */\nstatic const double K = 3;\n\n",
+        ).replace("x / 2", "std::sqrt(x) / K"),
         1,
         None,
     )
