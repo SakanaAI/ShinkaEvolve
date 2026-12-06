@@ -94,6 +94,24 @@ All notable changes to `shinka-evolve` are documented in this file.
 
 ### Fixed
 
+- Count failed program evaluations toward prompt exploration in PR #245. A
+  system prompt whose programs all fail no longer keeps its cold-start bonus:
+  the warm-up threshold and the UCB exploration bonus use the number of
+  evaluated programs, not the number of correct ones. Prompts tied for the top
+  score are chosen among uniformly. Thanks to @sunghunkwag for the fix and
+  regression tests.
+- Keep the code a full rewrite puts outside moved EVOLVE markers in PR #247.
+  When a rewrite of a single-region program moves its markers below the
+  imports or into a function body, `apply_full_patch` keeps the code above and
+  below them, where it used to drop it and store a program that failed to
+  import or parse. Thanks to @ixchio for the fix and regression tests.
+- Guard `sine_approx_headless` candidates with an import allowlist in PR #249.
+  The evaluator parses the candidate once and runs the tree it checked, hands
+  out only non-trigonometric `math` names and common `typing` names, and
+  stores a candidate that fails to load as incorrect. This closes the aliased
+  import and `getattr` bypass of the old substring check. It is a guard-rail
+  for the example, not a sandbox: candidates still run in the evaluator
+  process. Thanks to @khoap1220-hue for the parsed-source check and tests.
 - Reject zero and negative `num_runs` in `run_shinka_eval` with `ValueError`
   before loading the candidate or writing results in PR #243. Empty evaluations
   no longer record a successful correctness verdict. Thanks to @sunghunkwag
