@@ -17543,8 +17543,12 @@ console.error("[DEBUG] Error in processData:", error);
                         ? beatPercents.reduce((a, b) => a + b, 0) / beatPercents.length
                         : null;
                     
-                    // Store live fitness (as 0-1 scale like stored fitness)
-                    liveFitness = avgBeatPercent !== null ? avgBeatPercent / 100 : null;
+                    // Store live fitness (as 0-1 scale like stored fitness): the beat
+                    // percentages summed over the prompt's trials, failed ones counting 0
+                    const promptTrials = Math.max(promptData.program_count || 0, beatPercents.length);
+                    liveFitness = avgBeatPercent !== null
+                        ? beatPercents.reduce((a, b) => a + b, 0) / promptTrials / 100
+                        : null;
                     
                     // Store for sorting
                     window.promptGeneratedPrograms = enrichedPrograms;
