@@ -286,3 +286,83 @@ REPEATED = {
 @pytest.mark.parametrize(("code", "expected"), REPEATED.values(), ids=REPEATED)
 def test_repeated_marker_is_not_copied_into_the_region(code, expected):
     assert _apply(code, PY, "python") == (expected, 1, None)
+
+
+def test_moved_markers_in_a_block_comment_language():
+    original = (
+        "# Title\n\n"
+        "<!-- EVOLVE-BLOCK-START -->\n"
+        "Intro.\n\n"
+        "Body.\n"
+        "<!-- EVOLVE-BLOCK-END -->\n\n"
+        "Footer.\n"
+    )
+    code = (
+        "# Title\n\n"
+        "Intro, rewritten.\n\n"
+        "<!-- EVOLVE-BLOCK-START -->\n"
+        "Body, rewritten.\n"
+        "<!-- EVOLVE-BLOCK-END -->\n\n"
+        "Appendix.\n\n"
+        "Footer.\n"
+    )
+
+    assert _apply(code, original, "markdown") == (
+        original.replace("Intro.", "Intro, rewritten.").replace(
+            "Body.\n", "Body, rewritten.\n\nAppendix.\n"
+        ),
+        1,
+        None,
+    )
+
+
+def test_moved_markers_with_crlf_line_endings():
+    original = PY.replace("\n", "\r\n")
+    code, expected = (
+        text.replace("\n", "\r\n") for text in MOVED["start below the imports"][1:3]
+    )
+
+    assert _apply(code, original, "python") == (expected, 1, None)
+
+
+def test_code_after_the_end_marker_of_a_region_that_ends_the_file():
+    original = PY.split("# EVOLVE-BLOCK-END\n")[0] + "# EVOLVE-BLOCK-END\n"
+    code = original.replace("return x / 2", "return x / 3") + (
+        "\n\nif __name__ == '__main__':\n    print(radius(1.0))\n"
+    )
+
+    assert _apply(code, original, "python") == (
+        original.replace(
+            "    return x / 2\n",
+            "    return x / 3\n\n\n"
+            "if __name__ == '__main__':\n"
+            "    print(radius(1.0))\n",
+        ),
+        1,
+        None,
+    )
+
+
+def test_program_with_several_regions_takes_only_the_code_between_markers():
+    original = (
+        "import math\n"
+        "# EVOLVE-BLOCK-START\n"
+        "def radius(x):\n"
+        "    return x / 2\n"
+        "# EVOLVE-BLOCK-END\n"
+        "LIMIT = 1.0\n"
+        "# EVOLVE-BLOCK-START\n"
+        "def area(x):\n"
+        "    return math.pi * radius(x) ** 2\n"
+        "# EVOLVE-BLOCK-END\n"
+        "print(area(LIMIT))\n"
+    )
+    code = original.replace("import math\n", "import math\nK = 3\n").replace(
+        "return x / 2", "return x / K"
+    )
+
+    assert _apply(code, original, "python") == (
+        original.replace("return x / 2", "return x / K"),
+        1,
+        None,
+    )
