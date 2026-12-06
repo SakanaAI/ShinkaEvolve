@@ -102,6 +102,75 @@ def test_sine_approx_polynomial_candidate_ignores_stdout_noise(tmp_path: Path) -
 
 
 @pytest.mark.parametrize(
+    "code",
+    [
+        pytest.param(
+            "import math\n"
+            "def approximate(x):\n"
+            "    y = x / math.pi\n"
+            "    return 4.0 * y * (1.0 - abs(y))\n",
+            id="math-constant",
+        ),
+        pytest.param(
+            "from __future__ import annotations\n"
+            "from math import floor, pi, sqrt\n"
+            "from typing import List\n"
+            "import math as m\n"
+            "_ODD_TERMS: List[float] = [1.0, -1.0 / 6.0, 1.0 / 120.0, -1.0 / 5040.0]\n"
+            "def approximate(x: float) -> float:\n"
+            "    x = x - 2.0 * pi * floor((x + pi) / (2.0 * pi))\n"
+            "    total = 0.0\n"
+            "    for term in reversed(_ODD_TERMS):\n"
+            "        total = total * x * x + term\n"
+            "    return x * total + 0.0 * sqrt(m.fabs(x))\n"
+            "if __name__ == '__main__':\n"
+            "    print(approximate(1.0))\n",
+            id="math-and-typing-names",
+        ),
+        pytest.param(
+            "try:\n"
+            "    import numpy as np\n"
+            "except ImportError:\n"
+            "    np = None\n"
+            "def approximate(x):\n"
+            "    return x - x * x * x / 6.0\n",
+            id="optional-import-with-fallback",
+        ),
+        pytest.param(
+            "def approximate(x):\n"
+            "    vars = x * x\n"
+            "    eval = 1.0 - vars / 6.0\n"
+            "    return x * eval\n",
+            id="locals-named-like-blocked-builtins",
+        ),
+        pytest.param(
+            "class Cubic:\n"
+            "    def __init__(self, scale):\n"
+            "        self._scale = scale\n"
+            "        self.__offset = 0.0\n"
+            "    def at(self, x):\n"
+            "        return x - x * x * x / self._scale + self.__offset\n"
+            "_CUBIC = Cubic(6.0)\n"
+            "def approximate(x):\n"
+            "    return _CUBIC.at(x)\n",
+            id="class-with-private-attributes",
+        ),
+    ],
+)
+def test_sine_approx_accepts_candidates_within_the_rules(
+    tmp_path: Path,
+    code: str,
+) -> None:
+    metrics, correct = _evaluate_candidate(tmp_path, code)
+
+    assert correct == {"correct": True, "error": ""}
+    assert metrics["combined_score"] > SEED_SCORE
+
+
+_SHIFTED_COSINE = "(x - 1.5707963267948966)"
+
+
+@pytest.mark.parametrize(
     ("code", "expected_fragment"),
     [
         pytest.param(
@@ -109,13 +178,13 @@ def test_sine_approx_polynomial_candidate_ignores_stdout_noise(tmp_path: Path) -
             "_f = getattr(m, 's' + 'in')\n"
             "def approximate(x):\n"
             "    return _f(x)\n",
-            "blocked",
+            "blocked builtin: getattr",
             id="getattr-math-alias",
         ),
         pytest.param(
             "def approximate(x):\n"
-            "    return __import__('ma' + 'th').cos(x - 1.5707963267948966)\n",
-            "blocked builtin reference: __import__",
+            f"    return __import__('ma' + 'th').cos{_SHIFTED_COSINE}\n",
+            "blocked name: math.cos",
             id="dunder-import",
         ),
         pytest.param(
@@ -133,10 +202,104 @@ def test_sine_approx_polynomial_candidate_ignores_stdout_noise(tmp_path: Path) -
             id="scipy-import",
         ),
         pytest.param(
+            "from random import _sin\n"
+            "def approximate(x):\n"
+            "    return _sin(x)\n",
+            "blocked import: random",
+            id="sine-reexported-by-random",
+        ),
+        pytest.param(
+            "import statistics\n"
+            "_m = statistics.math\n"
+            "def approximate(x):\n"
+            f"    return _m.cos{_SHIFTED_COSINE}\n",
+            "blocked import: statistics",
+            id="math-reexported-by-statistics",
+        ),
+        pytest.param(
+            "import __main__\n"
+            "def approximate(x):\n"
+            f"    return __main__.math.cos{_SHIFTED_COSINE}\n",
+            "blocked import: __main__",
+            id="math-of-the-evaluator",
+        ),
+        pytest.param(
+            "from . import helpers\n"
+            "def approximate(x):\n"
+            "    return helpers.sin(x)\n",
+            "blocked relative import",
+            id="relative-import",
+        ),
+        pytest.param(
+            "from math import sin\n"
+            "def approximate(x):\n"
+            "    return sin(x)\n",
+            "blocked name: math.sin",
+            id="from-math-import-sin",
+        ),
+        pytest.param(
+            "from math import *\n"
+            "def approximate(x):\n"
+            "    return sin(x)\n",
+            "blocked name: math.*",
+            id="from-math-import-star",
+        ),
+        pytest.param(
+            "import math\n"
+            "def approximate(x):\n"
+            f"    return math.cos{_SHIFTED_COSINE}\n",
+            "blocked name: math.cos",
+            id="shifted-cosine",
+        ),
+        pytest.param(
+            "import math as m\n"
+            "_f = m\n"
+            "def approximate(x):\n"
+            f"    return _f.cos{_SHIFTED_COSINE}\n",
+            "blocked name: math.cos",
+            id="module-passed-as-value",
+        ),
+        pytest.param(
+            "class Holder:\n"
+            "    import math\n"
+            "def approximate(x):\n"
+            f"    return Holder.math.cos{_SHIFTED_COSINE}\n",
+            "blocked name: math.cos",
+            id="module-held-by-class",
+        ),
+        pytest.param(
+            "import typing\n"
+            "def approximate(x: \"__import__('math').sin(0.5)\"):\n"
+            "    return typing.get_type_hints(approximate)['x']\n",
+            "blocked name: typing.get_type_hints",
+            id="annotation-evaluated-by-typing",
+        ),
+        pytest.param(
+            "def approximate(x):\n"
+            "    return eval(\"__import__('math').sin(x)\")\n",
+            "blocked builtin: eval",
+            id="eval-string",
+        ),
+        pytest.param(
+            f"_m = __loader__.load_module('math')\n"
+            "def approximate(x):\n"
+            f"    return _m.cos{_SHIFTED_COSINE}\n",
+            "name '__loader__' is not defined",
+            id="loader-of-builtins",
+        ),
+        pytest.param(
             "def approximate(x):\n"
             "    return ().__class__.__bases__[0]\n",
-            "blocked attribute access: __class__",
+            "blocked attribute access: __bases__",
             id="dunder-traversal",
+        ),
+        pytest.param(
+            "def approximate(x):\n"
+            "    match x:\n"
+            "        case object(__class__=cls):\n"
+            "            return 0.0\n",
+            "blocked attribute access: __class__",
+            id="dunder-in-class-pattern",
         ),
         pytest.param(
             "def approximate(x):\n    return (\n",
@@ -145,7 +308,7 @@ def test_sine_approx_polynomial_candidate_ignores_stdout_noise(tmp_path: Path) -
         ),
     ],
 )
-def test_sine_approx_blocks_ast_bypasses(
+def test_sine_approx_blocks_shortcuts_to_a_library_sine(
     tmp_path: Path,
     code: str,
     expected_fragment: str,
@@ -178,7 +341,7 @@ def test_sine_approx_checks_the_source_the_interpreter_runs(
 ) -> None:
     # Read as UTF-8 the last line is a comment; decoded with the declared
     # encoding it holds a newline followed by an import of math.sin.
-    _assert_rejected(_evaluate_candidate(tmp_path, source), "blocked import: math")
+    _assert_rejected(_evaluate_candidate(tmp_path, source), "blocked name: math.sin")
 
 
 def test_sine_approx_reads_the_declared_source_encoding(tmp_path: Path) -> None:

@@ -1,78 +1,141 @@
+"""Evaluate a candidate sine approximation for the headless example.
+
+The task forbids calling a standard sine implementation. The checks here are
+a guard-rail that keeps mutation models off that shortcut: a candidate can
+import only the names in ``ALLOWED_IMPORTS``, cannot call the builtins in
+``BLOCKED_BUILTINS`` and cannot read dunder attributes.
+
+This is not a sandbox. The candidate runs inside this process, with its
+environment and file access, and indirect routes to a library sine remain
+(complex powers, for example).
+"""
+
 from __future__ import annotations
 
 import argparse
 import ast
+import builtins
+import importlib
 import json
 import math
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Callable
 
 
-BLOCKED_IMPORT_ROOTS = frozenset(
-    {
-        "builtins",
-        "cmath",
-        "ctypes",
-        "importlib",
-        "jax",
-        "math",
-        "mpmath",
-        "numpy",
-        "os",
-        "pylab",
-        "scipy",
-        "subprocess",
-        "sympy",
-        "sys",
-        "torch",
-    }
-)
+ALLOWED_IMPORTS: dict[str, frozenset[str]] = {
+    "math": frozenset(
+        {
+            "ceil",
+            "copysign",
+            "e",
+            "fabs",
+            "factorial",
+            "floor",
+            "fmod",
+            "fsum",
+            "inf",
+            "isclose",
+            "isfinite",
+            "isinf",
+            "isnan",
+            "nan",
+            "pi",
+            "remainder",
+            "sqrt",
+            "tau",
+            "trunc",
+        }
+    ),
+    "typing": frozenset(
+        {
+            "Any",
+            "Callable",
+            "Dict",
+            "Final",
+            "Iterable",
+            "Iterator",
+            "List",
+            "Optional",
+            "Sequence",
+            "Tuple",
+            "Union",
+        }
+    ),
+}
 
-BLOCKED_TRIG_NAMES = frozenset(
-    {
-        "acos",
-        "asin",
-        "atan",
-        "atan2",
-        "cos",
-        "cosh",
-        "exp",
-        "sin",
-        "sinc",
-        "sinh",
-        "tan",
-        "tanh",
-    }
-)
+# Builtins that would let a candidate get around the dunder attribute check.
+BLOCKED_BUILTINS = frozenset({"compile", "eval", "exec", "getattr", "vars"})
 
-BLOCKED_DYNAMIC_NAMES = frozenset(
-    {
-        "__import__",
-        "breakpoint",
-        "compile",
-        "eval",
-        "exec",
-        "getattr",
-        "globals",
-        "input",
-        "locals",
-        "open",
-        "vars",
-    }
-)
 
-BLOCKED_DUNDER_ATTRS = frozenset(
-    {
-        "__builtins__",
-        "__class__",
-        "__dict__",
-        "__globals__",
-        "__import__",
-        "__loader__",
-        "__spec__",
-        "__subclasses__",
+class _GuardedModule:
+    """Stand-in for an allowed module that exposes only its allowed names."""
+
+    def __init__(self, module: ModuleType, names: frozenset[str]) -> None:
+        self._module_name = module.__name__
+        for name in names:
+            setattr(self, name, getattr(module, name))
+
+    def __getattr__(self, name: str) -> Any:
+        raise AttributeError(_blocked_name(self._module_name, name))
+
+
+_GUARDED_MODULES = {
+    name: _GuardedModule(importlib.import_module(name), names)
+    for name, names in ALLOWED_IMPORTS.items()
+}
+
+
+def _blocked_name(module_name: str, name: str) -> str:
+    allowed = ", ".join(sorted(ALLOWED_IMPORTS[module_name]))
+    return f"blocked name: {module_name}.{name} (allowed: {allowed})"
+
+
+def _guarded_import(
+    name: str,
+    globals: Any = None,
+    locals: Any = None,
+    fromlist: tuple[str, ...] | None = (),
+    level: int = 0,
+) -> Any:
+    """Import statement hook that hands candidates only the allowed names."""
+    if level:
+        raise ImportError("blocked relative import")
+    if name == "__future__":
+        return builtins.__import__(name, globals, locals, fromlist or (), level)
+    module = _GUARDED_MODULES.get(name)
+    if module is None:
+        allowed = ", ".join(["__future__", *sorted(ALLOWED_IMPORTS)])
+        raise ImportError(f"blocked import: {name} (allowed: {allowed})")
+    for imported in fromlist or ():
+        if imported not in ALLOWED_IMPORTS[name]:
+            raise ImportError(_blocked_name(name, imported))
+    return module
+
+
+def _blocked_builtin(name: str) -> Callable[..., Any]:
+    def blocked(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError(f"blocked builtin: {name}")
+
+    return blocked
+
+
+def _candidate_builtins() -> dict[str, Any]:
+    candidate_builtins = {
+        name: value
+        for name, value in vars(builtins).items()
+        if not _is_dunder(name)
     }
-)
+    candidate_builtins.update(
+        {name: _blocked_builtin(name) for name in BLOCKED_BUILTINS}
+    )
+    candidate_builtins["__build_class__"] = builtins.__build_class__
+    candidate_builtins["__import__"] = _guarded_import
+    return candidate_builtins
+
+
+def _is_dunder(name: str) -> bool:
+    return name.startswith("__") and name.endswith("__")
 
 
 def _sample_points() -> list[float]:
@@ -86,33 +149,15 @@ def _sample_points() -> list[float]:
 
 def _source_violation(tree: ast.AST) -> str | None:
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                root = alias.name.split(".")[0]
-                if root in BLOCKED_IMPORT_ROOTS:
-                    return f"blocked import: {alias.name}"
-        elif isinstance(node, ast.ImportFrom):
-            if node.level:
-                return "blocked relative import"
-            root = (node.module or "").split(".")[0]
-            if root in BLOCKED_IMPORT_ROOTS:
-                return f"blocked import: {node.module}"
-            for alias in node.names:
-                if (
-                    alias.name == "*"
-                    or alias.name in BLOCKED_TRIG_NAMES
-                    or alias.name in BLOCKED_DYNAMIC_NAMES
-                ):
-                    return f"blocked imported symbol: {alias.name}"
-        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            if node.id in BLOCKED_DYNAMIC_NAMES or node.id == "__builtins__":
-                return f"blocked builtin reference: {node.id}"
-        elif isinstance(node, ast.Attribute):
-            if node.attr in BLOCKED_DUNDER_ATTRS:
-                return f"blocked attribute access: {node.attr}"
-            if node.attr in ("sin", "sinc"):
-                return f"blocked direct sine implementation: .{node.attr}"
-
+        if isinstance(node, ast.Attribute):
+            attributes = [node.attr]
+        elif isinstance(node, ast.MatchClass):
+            attributes = node.kwd_attrs
+        else:
+            continue
+        for attribute in attributes:
+            if _is_dunder(attribute):
+                return f"blocked attribute access: {attribute}"
     return None
 
 
@@ -127,7 +172,10 @@ def _load_approximate(program_path: str) -> Callable[[float], Any]:
     if violation:
         raise ValueError(violation)
 
-    namespace: dict[str, Any] = {"__name__": "program"}
+    namespace: dict[str, Any] = {
+        "__name__": "program",
+        "__builtins__": _candidate_builtins(),
+    }
     exec(compile(tree, program_path, "exec", dont_inherit=True), namespace)
     approximate = namespace.get("approximate")
     if not callable(approximate):
