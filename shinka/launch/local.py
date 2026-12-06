@@ -7,7 +7,7 @@ import threading
 import os
 import signal
 from pathlib import Path
-from typing import Optional, Tuple, TextIO, Dict
+from typing import Optional, Tuple, TextIO, Dict, Mapping
 from shinka.utils import load_results, parse_time_to_seconds
 import logging
 
@@ -249,6 +249,7 @@ def submit(
     env_overrides: Optional[Dict[str, str]] = None,
     *,
     timeout: Optional[str] = None,
+    base_env: Optional[Mapping[str, str]] = None,
 ):
     """
     Submits a command for local execution with real-time logging.
@@ -257,6 +258,9 @@ def submit(
         log_dir: The directory to store logs.
         cmd: The command and its arguments as a list of strings.
         verbose: Whether to enable verbose logging.
+        env_overrides: Variables set on top of the base environment.
+        base_env: The environment the process starts from. None means this
+            process's own environment.
         timeout: Accepted for callers that monitor with a timeout. Every
             evaluator leads its own process group, with or without one, so a
             timeout or cancellation can take its descendants down with it.
@@ -271,7 +275,7 @@ def submit(
     stderr_path = log_dir_path / "job_log.err"
 
     # Set up environment to force unbuffered output
-    env = os.environ.copy()
+    env = dict(os.environ if base_env is None else base_env)
     env["PYTHONUNBUFFERED"] = "1"  # Force Python to be unbuffered
     env["PYTHONIOENCODING"] = "utf-8"  # Ensure proper encoding
     if env_overrides:

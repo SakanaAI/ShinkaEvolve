@@ -1,4 +1,5 @@
 import logging
+import os
 import subprocess
 import threading
 import time
@@ -11,6 +12,7 @@ from uuid import uuid4
 from .local import submit as submit_local, monitor as monitor_local
 from .local import monitor_evaluation as monitor_local_evaluation
 from .local import ProcessWithLogging
+from .eval_env import evaluation_env
 from .fatal_signals import kill_evaluators_on_fatal_signals
 from .job_config import (
     JobConfig,
@@ -175,6 +177,11 @@ class JobScheduler:
             return None
         return self._build_eval_env()
 
+    def _build_local_base_env(self) -> Dict[str, str]:
+        """This process's environment without provider credentials."""
+        assert isinstance(self.config, LocalJobConfig)
+        return evaluation_env(os.environ, self.config.eval_env_passthrough)
+
     @property
     def longest_successful_runtime(self) -> Optional[float]:
         """Seconds the longest local evaluation with a correct result took."""
@@ -213,6 +220,7 @@ class JobScheduler:
                 verbose=self.verbose,
                 env_overrides=self._build_local_env_overrides(),
                 timeout=timeout,
+                base_env=self._build_local_base_env(),
             )
         elif self.job_type == "slurm_docker":
             assert isinstance(self.config, SlurmDockerJobConfig)
@@ -301,6 +309,7 @@ class JobScheduler:
                 cmd,
                 verbose=self.verbose,
                 env_overrides=self._build_local_env_overrides(),
+                base_env=self._build_local_base_env(),
             )
         elif self.job_type == "slurm_docker":
             assert isinstance(self.config, SlurmDockerJobConfig)

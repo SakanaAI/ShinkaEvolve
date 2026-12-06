@@ -20,6 +20,22 @@ def _validate_activation_config(
         raise ValueError("conda_env and activate_script are mutually exclusive")
 
 
+def _env_var_names(names: Any) -> List[str]:
+    """A list of environment variable names, from any sequence of them."""
+    if isinstance(names, (str, bytes)):
+        raise ValueError(
+            "eval_env_passthrough must be a list of variable names, "
+            f"not the string {names!r}"
+        )
+    names = list(names)
+    for name in names:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                f"eval_env_passthrough holds {name!r}, which is not a variable name"
+            )
+    return [name.strip() for name in names]
+
+
 def _validate_slurm_time(time_limit: str) -> None:
     """Reject a ``time`` that ``sbatch --time`` would not accept."""
     if str(time_limit).strip().lower() not in _UNLIMITED_SLURM_TIMES:
@@ -51,11 +67,15 @@ class LocalJobConfig(JobConfig):
     conda_env: Optional[str] = None
     activate_script: Optional[str] = None
     python_executable: Optional[str] = None
+    # Provider credential variables the evaluation process keeps. It starts
+    # without the others (see shinka.launch.eval_env).
+    eval_env_passthrough: List[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         _validate_activation_config(self.conda_env, self.activate_script)
         if self.time:
             parse_time_to_seconds(self.time)
+        self.eval_env_passthrough = _env_var_names(self.eval_env_passthrough)
 
 
 @dataclass

@@ -1,0 +1,58 @@
+"""The environment an evaluation process starts with.
+
+An evaluation process runs candidate code, and its output is stored and shown
+to the models. It therefore starts without the provider credentials of the
+process that launched it, and does not load them again from a dotenv file.
+
+This lowers what a candidate sees by accident. It is not a sandbox: candidate
+code runs as the same user and can still read files that hold credentials.
+"""
+
+from typing import Collection, Dict, Mapping
+
+from shinka.env import SKIP_DOTENV_ENV
+
+# Credentials the LLM clients read whose names do not end in a suffix below.
+PROVIDER_CREDENTIAL_ENV_VARS = frozenset(
+    {
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "ANTHROPIC_WEBHOOK_SIGNING_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "OPENAI_ADMIN_KEY",
+        "OPENAI_CUSTOM_HEADERS",
+        "OPENAI_WEBHOOK_SECRET",
+    }
+)
+# Covers every provider's key and the custom names of local endpoints.
+CREDENTIAL_ENV_SUFFIXES = ("_API_KEY",)
+
+
+def is_provider_credential(name: str) -> bool:
+    """Whether an environment variable of this name is kept from evaluations."""
+    upper_name = name.upper()
+    return upper_name in PROVIDER_CREDENTIAL_ENV_VARS or upper_name.endswith(
+        CREDENTIAL_ENV_SUFFIXES
+    )
+
+
+def evaluation_env(
+    launcher_env: Mapping[str, str], passthrough: Collection[str]
+) -> Dict[str, str]:
+    """The launcher's environment without provider credentials.
+
+    Variables named in ``passthrough`` are kept, for an evaluator that calls a
+    model itself.
+    """
+    kept = set(passthrough)
+    env = {
+        name: value
+        for name, value in launcher_env.items()
+        if name in kept or not is_provider_credential(name)
+    }
+    env[SKIP_DOTENV_ENV] = "1"
+    return env
