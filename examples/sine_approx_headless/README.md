@@ -41,6 +41,7 @@ A candidate that breaks a rule is stored as incorrect, with the reason as its
 feedback.
 
 This is a guard-rail, not a sandbox. Candidates run inside the evaluator
-process with its environment and file access, and the checks do not catch
-every indirect route to a library sine (a complex power such as
+process with its environment and file access (a local evaluation starts
+without the provider API keys, see `docs/configuration.md`), and the checks do
+not catch every indirect route to a library sine (a complex power such as
 `(-1.0) ** (x / pi)`, for example).

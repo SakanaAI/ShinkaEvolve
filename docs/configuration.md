@@ -447,6 +447,42 @@ complete CLI configuration.
 | `conda_env` | `Optional[str]` | `None` | Optional conda env for local execution. |
 | `activate_script` | `Optional[str]` | `None` | Optional sourceable env script, e.g. `.venv/bin/activate`. |
 | `python_executable` | `Optional[str]` | `None` | Interpreter that runs the evaluation script. `None` uses the interpreter running Shinka. Ignored when `conda_env` or `activate_script` is set. |
+| `eval_env_passthrough` | `List[str]` | `[]` | Provider credential variables the evaluation process keeps, e.g. `["OPENAI_API_KEY"]`. See [Credentials in local evaluation processes](#credentials-in-local-evaluation-processes). |
+
+### Credentials in local evaluation processes
+
+A local evaluation process runs candidate code, and what it prints is stored in
+the results directory and shown to the models. It therefore starts without the
+provider credentials of the Shinka process:
+
+- Variables whose names end in `_API_KEY` are left out, and so are
+  `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `AWS_ACCESS_KEY_ID`,
+  `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`,
+  `OPENAI_ADMIN_KEY`, `OPENAI_WEBHOOK_SECRET`, `OPENAI_CUSTOM_HEADERS`,
+  `ANTHROPIC_CUSTOM_HEADERS` and `ANTHROPIC_WEBHOOK_SIGNING_KEY`. Every other
+  variable is passed on, including what Shinka loaded from `.env`.
+- The process runs with `SHINKA_SKIP_DOTENV=1`, so importing `shinka` in the
+  evaluator does not load the `.env` files again.
+
+An evaluator that calls a model itself (an LLM judge, for example) needs its
+key. Name the variables it uses:
+
+```python
+LocalJobConfig(
+    eval_program_path="evaluate.py",
+    eval_env_passthrough=["OPENAI_API_KEY"],
+)
+```
+
+or `--set 'job.eval_env_passthrough=["OPENAI_API_KEY"]'` on the command line.
+
+This lowers what a candidate sees by accident; it is not a sandbox. Candidate
+code runs as your user, so it can still read a `.env` file, other credential
+files, and on Linux the environment of the Shinka process under `/proc`. Run
+Shinka in a container or under a separate account when you do not trust the
+models that write the candidates. An `activate_script` or a conda environment
+that exports credentials brings them back. Slurm jobs are not covered: they
+start with the environment of the submitting shell.
 
 `SlurmDockerJobConfig` adds:
 
