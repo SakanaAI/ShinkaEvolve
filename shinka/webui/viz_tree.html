@@ -17546,7 +17546,7 @@ console.error("[DEBUG] Error in processData:", error);
                     // Store live fitness (as 0-1 scale like stored fitness): the beat
                     // percentages summed over the prompt's trials, failed ones counting 0
                     const promptTrials = Math.max(promptData.program_count || 0, beatPercents.length);
-                    liveFitness = avgBeatPercent !== null
+                    liveFitness = promptTrials > 0
                         ? beatPercents.reduce((a, b) => a + b, 0) / promptTrials / 100
                         : null;
                     
