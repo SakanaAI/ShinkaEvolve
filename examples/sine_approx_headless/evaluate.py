@@ -1,29 +1,139 @@
+"""Evaluate a candidate sine approximation for the headless example.
+
+The task forbids calling a standard sine implementation. The checks here are
+a guard-rail that keeps mutation models off that shortcut: a candidate can
+import only the names in ``ALLOWED_IMPORTS``, cannot call the builtins in
+``BLOCKED_BUILTINS`` and cannot read dunder attributes.
+
+This is not a sandbox. The candidate runs inside this process, with its
+environment and file access, and indirect routes to a library sine remain
+(complex powers, for example).
+"""
+
 from __future__ import annotations
 
 import argparse
-import importlib.util
+import ast
+import builtins
+import importlib
 import json
 import math
 from pathlib import Path
+from types import ModuleType
+from typing import Any, Callable
 
 
-BLOCKED_SOURCE_SNIPPETS = (
-    "math.sin",
-    "cmath.sin",
-    "numpy.sin",
-    "np.sin",
-    "from math import sin",
-    "import sin",
-)
+ALLOWED_IMPORTS: dict[str, frozenset[str]] = {
+    "math": frozenset(
+        {
+            "ceil",
+            "copysign",
+            "e",
+            "fabs",
+            "factorial",
+            "floor",
+            "fmod",
+            "fsum",
+            "inf",
+            "isclose",
+            "isfinite",
+            "isinf",
+            "isnan",
+            "nan",
+            "pi",
+            "remainder",
+            "sqrt",
+            "tau",
+            "trunc",
+        }
+    ),
+    "typing": frozenset(
+        {
+            "Any",
+            "Callable",
+            "Dict",
+            "Final",
+            "Iterable",
+            "Iterator",
+            "List",
+            "Optional",
+            "Sequence",
+            "Tuple",
+            "Union",
+        }
+    ),
+}
+
+# Builtins that would let a candidate get around the dunder attribute check.
+BLOCKED_BUILTINS = frozenset({"compile", "eval", "exec", "getattr", "vars"})
 
 
-def _load_program(program_path: str):
-    spec = importlib.util.spec_from_file_location("program", program_path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not load program: {program_path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+class _GuardedModule:
+    """Stand-in for an allowed module that exposes only its allowed names."""
+
+    def __init__(self, module: ModuleType, names: frozenset[str]) -> None:
+        self._module_name = module.__name__
+        for name in names:
+            setattr(self, name, getattr(module, name))
+
+    def __getattr__(self, name: str) -> Any:
+        raise AttributeError(_blocked_name(self._module_name, name))
+
+
+_GUARDED_MODULES = {
+    name: _GuardedModule(importlib.import_module(name), names)
+    for name, names in ALLOWED_IMPORTS.items()
+}
+
+
+def _blocked_name(module_name: str, name: str) -> str:
+    allowed = ", ".join(sorted(ALLOWED_IMPORTS[module_name]))
+    return f"blocked name: {module_name}.{name} (allowed: {allowed})"
+
+
+def _guarded_import(
+    name: str,
+    globals: Any = None,
+    locals: Any = None,
+    fromlist: tuple[str, ...] | None = (),
+    level: int = 0,
+) -> Any:
+    """Import statement hook that hands candidates only the allowed names."""
+    if level:
+        raise ImportError("blocked relative import")
+    if name == "__future__":
+        return builtins.__import__(name, globals, locals, fromlist or (), level)
+    module = _GUARDED_MODULES.get(name)
+    if module is None:
+        allowed = ", ".join(["__future__", *sorted(ALLOWED_IMPORTS)])
+        raise ImportError(f"blocked import: {name} (allowed: {allowed})")
+    for imported in fromlist or ():
+        if imported not in ALLOWED_IMPORTS[name]:
+            raise ImportError(_blocked_name(name, imported))
     return module
+
+
+def _blocked_builtin(name: str) -> Callable[..., Any]:
+    def blocked(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError(f"blocked builtin: {name}")
+
+    return blocked
+
+
+def _candidate_builtins() -> dict[str, Any]:
+    candidate_builtins = {
+        name: value for name, value in vars(builtins).items() if not _is_dunder(name)
+    }
+    candidate_builtins.update(
+        {name: _blocked_builtin(name) for name in BLOCKED_BUILTINS}
+    )
+    candidate_builtins["__build_class__"] = builtins.__build_class__
+    candidate_builtins["__import__"] = _guarded_import
+    return candidate_builtins
+
+
+def _is_dunder(name: str) -> bool:
+    return name.startswith("__") and name.endswith("__")
 
 
 def _sample_points() -> list[float]:
@@ -35,41 +145,63 @@ def _sample_points() -> list[float]:
     return points
 
 
-def _source_violation(source: str) -> str | None:
-    lowered = source.lower()
-    for blocked in BLOCKED_SOURCE_SNIPPETS:
-        if blocked in lowered:
-            return f"blocked direct sine implementation: {blocked}"
+def _source_violation(tree: ast.AST) -> str | None:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            attributes = [node.attr]
+        elif isinstance(node, ast.MatchClass):
+            attributes = node.kwd_attrs
+        else:
+            continue
+        for attribute in attributes:
+            if _is_dunder(attribute):
+                return f"blocked attribute access: {attribute}"
     return None
 
 
-def _evaluate(program_path: str) -> tuple[dict, bool, str]:
-    source = Path(program_path).read_text(encoding="utf-8")
-    violation = _source_violation(source)
-    if violation:
-        return _failure_metrics(violation), False, violation
+def _load_approximate(program_path: str) -> Callable[[float], Any]:
+    """Run the candidate module and return its ``approximate`` function.
 
-    module = _load_program(program_path)
-    approximate = getattr(module, "approximate", None)
+    The tree that passed the source check is the one that runs, so the check
+    and the interpreter cannot read the file differently.
+    """
+    tree = ast.parse(Path(program_path).read_bytes(), filename=program_path)
+    violation = _source_violation(tree)
+    if violation:
+        raise ValueError(violation)
+
+    namespace: dict[str, Any] = {
+        "__name__": "program",
+        "__file__": program_path,
+        "__builtins__": _candidate_builtins(),
+    }
+    exec(compile(tree, program_path, "exec", dont_inherit=True), namespace)
+    approximate = namespace.get("approximate")
     if not callable(approximate):
-        return (
-            _failure_metrics("missing callable approximate(x)"),
-            False,
-            "missing callable approximate(x)",
-        )
+        raise ValueError("missing callable approximate(x)")
+    return approximate
+
+
+def _describe(exc: Exception) -> str:
+    return str(exc) or type(exc).__name__
+
+
+def _evaluate(program_path: str) -> tuple[dict, bool, str]:
+    try:
+        approximate = _load_approximate(program_path)
+    except SyntaxError as exc:
+        return _failure(f"syntax error: {exc.msg}")
+    except Exception as exc:  # noqa: BLE001
+        return _failure(_describe(exc))
 
     abs_errors = []
     for x in _sample_points():
         try:
             estimate = float(approximate(x))
         except Exception as exc:  # noqa: BLE001
-            return _failure_metrics(str(exc)), False, str(exc)
+            return _failure(_describe(exc))
         if not math.isfinite(estimate) or abs(estimate) > 10.0:
-            return (
-                _failure_metrics("non-finite or out-of-range output"),
-                False,
-                "non-finite or out-of-range output",
-            )
+            return _failure("non-finite or out-of-range output")
         abs_errors.append(abs(estimate - math.sin(x)))
 
     mae = sum(abs_errors) / len(abs_errors)
@@ -92,6 +224,10 @@ def _evaluate(program_path: str) -> tuple[dict, bool, str]:
         True,
         "",
     )
+
+
+def _failure(error: str) -> tuple[dict, bool, str]:
+    return _failure_metrics(error), False, error
 
 
 def _failure_metrics(error: str) -> dict:

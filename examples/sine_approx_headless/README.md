@@ -26,3 +26,21 @@ The Python runner variant uses both Codex and Claude through Headless, runs for
 ```bash
 python examples/sine_approx_headless/run_evo.py
 ```
+
+## What the evaluator allows
+
+`evaluate.py` keeps mutation models off the shortcut of calling a library sine:
+
+- Imports are limited to `__future__`, a short list of `math` names
+  (constants, rounding, `sqrt`; nothing trigonometric or exponential) and
+  common `typing` names. `ALLOWED_IMPORTS` in `evaluate.py` holds the list.
+- `compile`, `eval`, `exec`, `getattr` and `vars` raise, and dunder attribute
+  access such as `obj.__class__` is rejected.
+
+A candidate that breaks a rule is stored as incorrect, with the reason as its
+feedback.
+
+This is a guard-rail, not a sandbox. Candidates run inside the evaluator
+process with its environment and file access, and the checks do not catch
+every indirect route to a library sine (a complex power such as
+`(-1.0) ** (x / pi)`, for example).
