@@ -132,6 +132,10 @@ _UCB_COST_KWARGS = (
     "cost_ref_percentile",
 )
 
+# Failure classes of a patch request that count as a failed trial of the system
+# prompt it used: the model answered, and its answer gave no program.
+_PROMPT_TRIAL_FAILURE_CLASSES = frozenset({"llm_output_invalid", "patch_apply_failed"})
+
 # The outcomes of the proposal task this coroutine runs in, if it runs in one.
 _task_outcomes: ContextVar[Optional[ProposalOutcomes]] = ContextVar(
     "task_outcomes", default=None
@@ -1937,7 +1941,7 @@ class ShinkaEvolveRunner:
     async def _update_prompt_fitness(
         self,
         prompt_id: Optional[str],
-        program_id: str,
+        program_id: Optional[str],
         program_score: float,
         improvement: float,
         correct: bool = True,
@@ -1951,7 +1955,8 @@ class ShinkaEvolveRunner:
 
         Args:
             prompt_id: ID of the prompt used to generate the program
-            program_id: ID of the generated program
+            program_id: ID of the generated program, or None for a trial that
+                gave no program
             program_score: The absolute score of the program (combined_score)
             improvement: Score improvement (child_score - parent_score), kept for logging
             correct: Whether the program was correct. An incorrect program
@@ -1999,6 +2004,37 @@ class ShinkaEvolveRunner:
 
         except Exception as e:
             logger.error(f"Failed to update prompt fitness: {e}")
+
+    async def _record_failed_prompt_trial(
+        self, meta_patch_data: Dict[str, Any], failure_reason: str
+    ) -> None:
+        """Count a patch request that gave no program as a failed trial of its prompt.
+
+        Only failures of the model's answer count (see
+        _PROMPT_TRIAL_FAILURE_CLASSES). An unreachable endpoint or any other
+        error says nothing about the prompt and leaves it alone.
+
+        The prompt side-effect lock is not taken: it is held across the LLM
+        call of a prompt evolution, and this update does not await between
+        reading and writing the prompt's row.
+        """
+        prompt_id = meta_patch_data.get("system_prompt_id")
+        if not prompt_id or not self.evo_config.evolve_prompts:
+            return
+        failure_class = self._classify_failed_proposal(
+            failure_stage="proposal",
+            failure_reason=failure_reason,
+            meta_patch_data=meta_patch_data,
+        )
+        if failure_class not in _PROMPT_TRIAL_FAILURE_CLASSES:
+            return
+        await self._update_prompt_fitness(
+            prompt_id,
+            None,
+            program_score=0.0,
+            improvement=0.0,
+            correct=False,
+        )
 
     def _schedule_prompt_percentile_recompute(self, recompute_interval: int) -> None:
         """Debounce global prompt percentile recomputation onto a background task."""
@@ -3456,6 +3492,9 @@ class ShinkaEvolveRunner:
                                 meta_patch_data.get("last_error_msg")
                                 or meta_patch_data.get("error_attempt")
                                 or "Patch generation failed before evaluation"
+                            )
+                            await self._record_failed_prompt_trial(
+                                meta_patch_data, last_failure_reason
                             )
                             if endpoint_failed:
                                 # Another model of the pool may still be reachable.

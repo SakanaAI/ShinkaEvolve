@@ -703,8 +703,9 @@ class SystemPromptDatabase:
         where:
         - fitness: average percentile over the prompt's trials (failed ones count as 0)
         - c: exploration constant (higher = more exploration)
-        - N: total number of evaluated programs across archived prompts
-        - n: number of evaluated programs for this prompt, including failures
+        - N: total number of trials across archived prompts
+        - n: number of trials of this prompt: its evaluated programs, correct
+          or not, and its patch requests that gave no program
 
         With epsilon-greedy: with probability epsilon, sample uniformly at random
         instead of using UCB. This ensures exploration of the full archive.
