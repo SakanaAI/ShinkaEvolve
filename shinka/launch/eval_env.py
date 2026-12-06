@@ -8,9 +8,13 @@ This lowers what a candidate sees by accident. It is not a sandbox: candidate
 code runs as the same user and can still read files that hold credentials.
 """
 
+import os
 from typing import Collection, Dict, Mapping
 
 from shinka.env import SKIP_DOTENV_ENV
+
+# Windows treats environment variable names as case-insensitive.
+_NAMES_IGNORE_CASE = os.name == "nt"
 
 # Credentials the LLM clients read whose names do not end in a suffix below.
 PROVIDER_CREDENTIAL_ENV_VARS = frozenset(
@@ -28,7 +32,8 @@ PROVIDER_CREDENTIAL_ENV_VARS = frozenset(
         "OPENAI_WEBHOOK_SECRET",
     }
 )
-# Covers every provider's key and the custom names of local endpoints.
+# Covers the key of every provider. A local endpoint whose `api_key_env` names a
+# variable without this suffix keeps that variable in evaluations.
 CREDENTIAL_ENV_SUFFIXES = ("_API_KEY",)
 
 
@@ -40,6 +45,10 @@ def is_provider_credential(name: str) -> bool:
     )
 
 
+def _comparable(name: str) -> str:
+    return name.upper() if _NAMES_IGNORE_CASE else name
+
+
 def evaluation_env(
     launcher_env: Mapping[str, str], passthrough: Collection[str]
 ) -> Dict[str, str]:
@@ -48,11 +57,11 @@ def evaluation_env(
     Variables named in ``passthrough`` are kept, for an evaluator that calls a
     model itself.
     """
-    kept = set(passthrough)
+    kept = {_comparable(name) for name in passthrough}
     env = {
         name: value
         for name, value in launcher_env.items()
-        if name in kept or not is_provider_credential(name)
+        if _comparable(name) in kept or not is_provider_credential(name)
     }
     env[SKIP_DOTENV_ENV] = "1"
     return env
