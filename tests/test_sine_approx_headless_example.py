@@ -155,6 +155,12 @@ def test_sine_approx_polynomial_candidate_ignores_stdout_noise(tmp_path: Path) -
             "    return _CUBIC.at(x)\n",
             id="class-with-private-attributes",
         ),
+        pytest.param(
+            "_SOURCE = (__name__, __file__)\n"
+            "def approximate(x):\n"
+            "    return x - x * x * x / 6.0\n",
+            id="module-name-and-file",
+        ),
     ],
 )
 def test_sine_approx_accepts_candidates_within_the_rules(
@@ -281,7 +287,7 @@ _SHIFTED_COSINE = "(x - 1.5707963267948966)"
             id="eval-string",
         ),
         pytest.param(
-            f"_m = __loader__.load_module('math')\n"
+            "_m = __loader__.load_module('math')\n"
             "def approximate(x):\n"
             f"    return _m.cos{_SHIFTED_COSINE}\n",
             "name '__loader__' is not defined",

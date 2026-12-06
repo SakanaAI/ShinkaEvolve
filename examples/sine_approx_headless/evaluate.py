@@ -122,9 +122,7 @@ def _blocked_builtin(name: str) -> Callable[..., Any]:
 
 def _candidate_builtins() -> dict[str, Any]:
     candidate_builtins = {
-        name: value
-        for name, value in vars(builtins).items()
-        if not _is_dunder(name)
+        name: value for name, value in vars(builtins).items() if not _is_dunder(name)
     }
     candidate_builtins.update(
         {name: _blocked_builtin(name) for name in BLOCKED_BUILTINS}
@@ -174,6 +172,7 @@ def _load_approximate(program_path: str) -> Callable[[float], Any]:
 
     namespace: dict[str, Any] = {
         "__name__": "program",
+        "__file__": program_path,
         "__builtins__": _candidate_builtins(),
     }
     exec(compile(tree, program_path, "exec", dont_inherit=True), namespace)
