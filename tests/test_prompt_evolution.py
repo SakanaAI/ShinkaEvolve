@@ -372,6 +372,24 @@ class TestSystemPromptDatabase:
             selected = memory_db.sample(epsilon=0.0)
         assert selected is not None and selected.id == mutation.id
 
+    def test_ucb_tie_without_exploration_bonus_samples_every_prompt(self, memory_db):
+        parent = create_system_prompt("Parent")
+        memory_db.add(parent)
+        mutation = create_system_prompt("Mutation", parent_id=parent.id, generation=1)
+        memory_db.add(mutation)
+        for prompt in (parent, mutation):
+            for _ in range(memory_db.config.min_programs_for_fitness):
+                memory_db.update_fitness(prompt.id, percentile=0.0, correct=False)
+
+        # No correct program anywhere and c = 0: every score is 0.
+        selections = set()
+        for _ in range(50):
+            selected = memory_db.sample(exploration_constant=0.0, epsilon=0.0)
+            assert selected is not None
+            selections.add(selected.id)
+
+        assert selections == {parent.id, mutation.id}
+
     def test_get_best_prompt(self, memory_db):
         """Test getting the best prompt."""
         # Add prompts with different fitness

@@ -708,6 +708,8 @@ class SystemPromptDatabase:
         For new prompts with insufficient data, uses an optimistic prior instead
         of infinite UCB to prevent newest prompts from always being selected.
 
+        Prompts tied for the highest score are chosen among uniformly at random.
+
         Args:
             exploration_constant: Override for UCB exploration constant
             epsilon: Override for epsilon-greedy probability (0.0 to 1.0)
@@ -787,15 +789,11 @@ class SystemPromptDatabase:
 
         ucb_scores = np.array(ucb_scores)
 
-        # Handle infinite scores (only if not using optimistic prior)
-        inf_mask = np.isinf(ucb_scores)
-        if np.any(inf_mask):
-            # Randomly select among prompts with infinite UCB (need exploration)
-            inf_indices = np.where(inf_mask)[0]
-            idx = np.random.choice(inf_indices)
-        else:
-            # Select the prompt with highest UCB score
-            idx = np.argmax(ucb_scores)
+        # Select the prompt with the highest UCB score. Prompts can share it
+        # (untried ones, or equal fitness with c = 0): choose among those
+        # uniformly, since archive order says nothing about them.
+        top_indices = np.flatnonzero(ucb_scores == ucb_scores.max())
+        idx = int(np.random.choice(top_indices))
 
         selected = archive[idx]
 
