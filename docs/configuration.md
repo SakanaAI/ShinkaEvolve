@@ -462,7 +462,8 @@ provider credentials of the Shinka process:
   `ANTHROPIC_CUSTOM_HEADERS` and `ANTHROPIC_WEBHOOK_SIGNING_KEY`. Every other
   variable is passed on, including what Shinka loaded from `.env`.
 - The process runs with `SHINKA_SKIP_DOTENV=1`, so importing `shinka` in the
-  evaluator does not load the `.env` files again.
+  evaluator does not load the `.env` files again. Processes the evaluator
+  starts inherit the setting.
 
 An evaluator that calls a model itself (an LLM judge, for example) needs its
 key. Name the variables it uses:
@@ -475,14 +476,21 @@ LocalJobConfig(
 ```
 
 or `--set 'job.eval_env_passthrough=["OPENAI_API_KEY"]'` on the command line.
+With `shinka_launch`, a task sets `local_eval_env_passthrough`; the
+`novelty_generator` task does so for its Bedrock judge.
 
 This lowers what a candidate sees by accident; it is not a sandbox. Candidate
 code runs as your user, so it can still read a `.env` file, other credential
 files, and on Linux the environment of the Shinka process under `/proc`. Run
 Shinka in a container or under a separate account when you do not trust the
-models that write the candidates. An `activate_script` or a conda environment
-that exports credentials brings them back. Slurm jobs are not covered: they
-start with the environment of the submitting shell.
+models that write the candidates. Also not covered:
+
+- A key in a variable of another name, such as a local endpoint's
+  `?api_key_env=VLLM_TOKEN`. Use a name ending in `_API_KEY`.
+- An `activate_script`, which runs in a login shell: credentials exported by
+  the script or by `~/.profile` come back. The same holds for a conda
+  environment that exports them.
+- Slurm jobs. They start with the environment of the submitting shell.
 
 `SlurmDockerJobConfig` adds:
 
