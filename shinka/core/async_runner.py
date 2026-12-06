@@ -132,8 +132,8 @@ _UCB_COST_KWARGS = (
     "cost_ref_percentile",
 )
 
-# Failure classes of a patch request that count as a failed trial of the system
-# prompt it used: the model answered, and its answer gave no program.
+# Failure classes of an answered patch request that count as a failed trial of
+# the system prompt it used: the model's answer gave no program.
 _PROMPT_TRIAL_FAILURE_CLASSES = frozenset({"llm_output_invalid", "patch_apply_failed"})
 
 # The outcomes of the proposal task this coroutine runs in, if it runs in one.
@@ -2010,9 +2010,10 @@ class ShinkaEvolveRunner:
     ) -> None:
         """Count a patch request that gave no program as a failed trial of its prompt.
 
-        Only failures of the model's answer count (see
-        _PROMPT_TRIAL_FAILURE_CLASSES). An unreachable endpoint or any other
-        error says nothing about the prompt and leaves it alone.
+        Only an answer that could not be used counts (see
+        _PROMPT_TRIAL_FAILURE_CLASSES). A request nothing answered (an outage,
+        a rate limit, an unreachable endpoint) or any other error says nothing
+        about the prompt and leaves it alone.
 
         The prompt side-effect lock is not taken: it is held across the LLM
         call of a prompt evolution, and this update does not await between
@@ -2020,6 +2021,8 @@ class ShinkaEvolveRunner:
         """
         prompt_id = meta_patch_data.get("system_prompt_id")
         if not prompt_id or not self.evo_config.evolve_prompts:
+            return
+        if not meta_patch_data.get("model_answered"):
             return
         failure_class = self._classify_failed_proposal(
             failure_stage="proposal",
@@ -4573,6 +4576,7 @@ class ShinkaEvolveRunner:
                 model_name = llm_kwargs.get("model_name", "unknown")
                 self.llm_selection.update_submitted(model_name)
 
+            model_answered = False
             for patch_attempt in range(self.evo_config.max_patch_attempts):
                 # Query LLM for patch
                 response = await self.llm.query(
@@ -4617,6 +4621,7 @@ class ShinkaEvolveRunner:
                         break
 
                 # Extract patch name and description from LLM response
+                model_answered = True
                 patch_name = extract_between(
                     response.content, "<NAME>", "</NAME>", False
                 )
@@ -4747,6 +4752,9 @@ class ShinkaEvolveRunner:
                 **llm_kwargs,
                 "llm_result": response.to_dict() if "response" in locals() and response else None,
                 "non_retryable": bool(output_limit_error),
+                # Whether any attempt came back with text: an unusable
+                # answer, as opposed to a request nothing answered.
+                "model_answered": model_answered,
             }
 
             # No usable patch: a failed proposal for the LLM selection. Its
