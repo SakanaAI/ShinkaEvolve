@@ -7,6 +7,11 @@ from typing import Any, Dict, List
 
 import pytest
 
+from hydra import compose, initialize_config_dir
+from hydra.utils import instantiate
+
+import shinka.launch.eval_env as eval_env_module
+from shinka.configs import config_root
 from shinka.env import SKIP_DOTENV_ENV, load_shinka_dotenv
 from shinka.launch import JobScheduler, LocalJobConfig
 from shinka.launch.eval_env import evaluation_env, is_provider_credential
@@ -137,8 +142,64 @@ def test_passthrough_rejects_what_is_not_a_list_of_names(value: Any) -> None:
         LocalJobConfig(eval_env_passthrough=value)
 
 
+def test_passthrough_ignores_case_where_the_platform_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launcher_env = {"OPENAI_API_KEY": "secret"}
+    assert "OPENAI_API_KEY" not in evaluation_env(launcher_env, ["openai_api_key"])
+
+    monkeypatch.setattr(eval_env_module, "_NAMES_IGNORE_CASE", True)
+    assert "OPENAI_API_KEY" in evaluation_env(launcher_env, ["openai_api_key"])
+
+
+def test_unconventional_key_name_is_not_recognized() -> None:
+    """Documented limit: only the listed names and the _API_KEY suffix are dropped."""
+    assert not is_provider_credential("VLLM_TOKEN")
+
+
+@pytest.mark.parametrize(
+    "task, expected",
+    [
+        ("circle_packing", []),
+        (
+            "novelty_generator",
+            [
+                "AWS_ACCESS_KEY_ID",
+                "AWS_SECRET_ACCESS_KEY",
+                "AWS_SESSION_TOKEN",
+                "AWS_BEARER_TOKEN_BEDROCK",
+            ],
+        ),
+    ],
+)
+def test_hydra_local_job_keeps_what_the_task_evaluator_needs(
+    task: str, expected: List[str]
+) -> None:
+    with config_root() as configs:
+        with initialize_config_dir(version_base=None, config_dir=str(configs)):
+            cfg = compose(config_name="config", overrides=[f"task@_global_={task}"])
+            job_config = instantiate(cfg.job_config)
+
+    assert isinstance(job_config, LocalJobConfig)
+    assert job_config.eval_env_passthrough == expected
+    assert type(job_config.eval_env_passthrough) is list
+
+
+def test_hydra_slurm_job_is_not_given_the_local_setting() -> None:
+    with config_root() as configs:
+        with initialize_config_dir(version_base=None, config_dir=str(configs)):
+            cfg = compose(
+                config_name="config",
+                overrides=["task@_global_=novelty_generator", "cluster@_global_=remote"],
+            )
+    assert "eval_env_passthrough" not in cfg.job_config
+
+
 def _evaluation_environment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, passthrough: List[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    passthrough: List[str],
+    launch: str = "run",
 ) -> Dict[str, str]:
     """What a real local evaluation process finds in os.environ."""
     evaluator = tmp_path / "evaluate.py"
@@ -163,16 +224,21 @@ def _evaluation_environment(
         ),
     )
     try:
-        scheduler.run(str(program), str(results_dir))
+        if launch == "run":  # the seed program
+            scheduler.run(str(program), str(results_dir))
+        else:  # every later candidate
+            job = scheduler.submit_async(str(program), str(results_dir))
+            assert job.process.wait(timeout=60) == 0
     finally:
         scheduler.shutdown()
     return json.loads((results_dir / "env.json").read_text())
 
 
+@pytest.mark.parametrize("launch", ["run", "submit_async"])
 def test_local_evaluation_process_does_not_see_provider_credentials(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch: str
 ) -> None:
-    env = _evaluation_environment(tmp_path, monkeypatch, [])
+    env = _evaluation_environment(tmp_path, monkeypatch, [], launch)
 
     assert "OPENAI_API_KEY" not in env
     assert "AWS_SECRET_ACCESS_KEY" not in env
