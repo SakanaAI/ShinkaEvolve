@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import argparse
 import ast
-import importlib.util
 import json
 import math
 from pathlib import Path
+from typing import Any, Callable
 
 
 BLOCKED_IMPORT_ROOTS = frozenset(
@@ -75,15 +75,6 @@ BLOCKED_DUNDER_ATTRS = frozenset(
 )
 
 
-def _load_program(program_path: str):
-    spec = importlib.util.spec_from_file_location("program", program_path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not load program: {program_path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def _sample_points() -> list[float]:
     points = []
     for index in range(161):
@@ -93,12 +84,7 @@ def _sample_points() -> list[float]:
     return points
 
 
-def _source_violation(source: str) -> str | None:
-    try:
-        tree = ast.parse(source)
-    except SyntaxError as exc:
-        return f"syntax error: {exc.msg}"
-
+def _source_violation(tree: ast.AST) -> str | None:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -130,23 +116,36 @@ def _source_violation(source: str) -> str | None:
     return None
 
 
+def _load_approximate(program_path: str) -> Callable[[float], Any]:
+    """Run the candidate module and return its ``approximate`` function.
+
+    The tree that passed the source check is the one that runs, so the check
+    and the interpreter cannot read the file differently.
+    """
+    tree = ast.parse(Path(program_path).read_bytes(), filename=program_path)
+    violation = _source_violation(tree)
+    if violation:
+        raise ValueError(violation)
+
+    namespace: dict[str, Any] = {"__name__": "program"}
+    exec(compile(tree, program_path, "exec", dont_inherit=True), namespace)
+    approximate = namespace.get("approximate")
+    if not callable(approximate):
+        raise ValueError("missing callable approximate(x)")
+    return approximate
+
+
 def _describe(exc: Exception) -> str:
     return str(exc) or type(exc).__name__
 
 
 def _evaluate(program_path: str) -> tuple[dict, bool, str]:
-    source = Path(program_path).read_text(encoding="utf-8")
-    violation = _source_violation(source)
-    if violation:
-        return _failure(violation)
-
     try:
-        module = _load_program(program_path)
+        approximate = _load_approximate(program_path)
+    except SyntaxError as exc:
+        return _failure(f"syntax error: {exc.msg}")
     except Exception as exc:  # noqa: BLE001
         return _failure(_describe(exc))
-    approximate = getattr(module, "approximate", None)
-    if not callable(approximate):
-        return _failure("missing callable approximate(x)")
 
     abs_errors = []
     for x in _sample_points():

@@ -154,6 +154,47 @@ def test_sine_approx_blocks_ast_bypasses(
 
 
 @pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            b"# coding: utf-7\n"
+            b"def approximate(x):\n"
+            b"    return x\n"
+            b"#+AAo-from math import sin as approximate\n",
+            id="utf-7-newline-in-comment",
+        ),
+        pytest.param(
+            b"# coding: raw_unicode_escape\n"
+            b"def approximate(x):\n"
+            b"    return x\n"
+            b"#\\u000afrom math import sin as approximate\n",
+            id="escaped-newline-in-comment",
+        ),
+    ],
+)
+def test_sine_approx_checks_the_source_the_interpreter_runs(
+    tmp_path: Path,
+    source: bytes,
+) -> None:
+    # Read as UTF-8 the last line is a comment; decoded with the declared
+    # encoding it holds a newline followed by an import of math.sin.
+    _assert_rejected(_evaluate_candidate(tmp_path, source), "blocked import: math")
+
+
+def test_sine_approx_reads_the_declared_source_encoding(tmp_path: Path) -> None:
+    metrics, correct = _evaluate_candidate(
+        tmp_path,
+        b"# coding: latin-1\n"
+        b"# approximation fran\xe7aise\n"
+        b"def approximate(x):\n"
+        b"    return x\n",
+    )
+
+    assert correct == {"correct": True, "error": ""}
+    assert metrics["combined_score"] == pytest.approx(SEED_SCORE)
+
+
+@pytest.mark.parametrize(
     ("code", "expected_fragment"),
     [
         pytest.param("approximate = 42\n", "missing callable approximate(x)", id="non-callable"),
