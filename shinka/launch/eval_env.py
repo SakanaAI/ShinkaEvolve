@@ -83,8 +83,13 @@ def evaluation_env(
     model itself.
     """
     withheld = set(withheld_variables(launcher_env, passthrough))
+    # The launcher's own setting goes too, under any case where names ignore
+    # it: a second spelling must not stand beside the one set below.
+    skip_dotenv = _comparable(SKIP_DOTENV_ENV)
     env = {
-        name: value for name, value in launcher_env.items() if name not in withheld
+        name: value
+        for name, value in launcher_env.items()
+        if name not in withheld and _comparable(name) != skip_dotenv
     }
     env[SKIP_DOTENV_ENV] = "1"
     return env

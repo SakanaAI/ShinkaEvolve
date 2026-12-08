@@ -161,6 +161,23 @@ def test_passthrough_ignores_case_where_the_platform_does(
     assert "OPENAI_API_KEY" in evaluation_env(launcher_env, ["openai_api_key"])
 
 
+def test_evaluation_env_holds_the_dotenv_setting_once_where_names_ignore_case(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launcher_env = {SKIP_DOTENV_ENV: "0", SKIP_DOTENV_ENV.lower(): "0", "PATH": "/bin"}
+
+    monkeypatch.setattr(eval_env_module, "_NAMES_IGNORE_CASE", True)
+    assert evaluation_env(launcher_env, []) == {"PATH": "/bin", SKIP_DOTENV_ENV: "1"}
+
+    # Where names are case-sensitive the other spelling is another variable.
+    monkeypatch.setattr(eval_env_module, "_NAMES_IGNORE_CASE", False)
+    assert evaluation_env(launcher_env, []) == {
+        "PATH": "/bin",
+        SKIP_DOTENV_ENV.lower(): "0",
+        SKIP_DOTENV_ENV: "1",
+    }
+
+
 def test_unconventional_key_name_is_not_recognized() -> None:
     """Documented limit: only the listed names and the _API_KEY suffix are dropped."""
     assert not is_provider_credential("VLLM_TOKEN")
