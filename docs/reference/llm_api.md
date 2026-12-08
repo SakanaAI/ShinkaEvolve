@@ -52,6 +52,11 @@ Cancelling a single query after it received billed empty replies raises
 count. Direct callers can account for those charges before propagating
 cancellation. Charges for requests without a received usage report are unknown.
 
+Catch it in the task that awaits the query. On Python 3.10, whoever awaits a
+cancelled task gets a new plain `asyncio.CancelledError`; the
+`BilledCancellationError` is only its `__context__`. From Python 3.11 on, the
+task re-raises the original exception.
+
 ::: shinka.llm.llm.AsyncLLMClient
     handler: python
     options:
