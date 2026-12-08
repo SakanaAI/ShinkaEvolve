@@ -281,10 +281,13 @@ class SystemPromptDatabase:
 
         self.conn.row_factory = sqlite3.Row
         self.cursor = self.conn.cursor()
+        fitness_rewritten = False
         if not self.read_only:
             self._create_tables()
-            self._bring_stored_fitness_to_trial_rule()
+            fitness_rewritten = self._bring_stored_fitness_to_trial_rule()
         self._load_metadata_from_db()
+        if fitness_rewritten:
+            self._update_best_prompt()
 
         count = self._count_prompts_in_db()
         logger.debug(f"SystemPrompt DB initialized with {count} prompts.")
@@ -431,8 +434,10 @@ class SystemPromptDatabase:
         logger.debug("SystemPrompt database tables and indices created.")
 
     @prompt_db_retry()
-    def _bring_stored_fitness_to_trial_rule(self) -> None:
+    def _bring_stored_fitness_to_trial_rule(self) -> bool:
         """Rewrite fitness values that were stored under the earlier rule.
+
+        Returns whether any value changed.
 
         Fitness used to be the mean percentile over correct programs only. A
         row written that way would be compared with rows under the current
@@ -465,6 +470,7 @@ class SystemPromptDatabase:
                 "percentile over all trials.",
                 rewritten,
             )
+        return rewritten > 0
 
     @prompt_db_retry()
     def _load_metadata_from_db(self):
@@ -593,7 +599,7 @@ class SystemPromptDatabase:
         self._update_archive(prompt, force=is_evolved)
 
         # Update best prompt tracking
-        self._update_best_prompt(prompt)
+        self._update_best_prompt()
 
         # Update generation tracking
         if prompt.generation > self.last_generation:
@@ -952,7 +958,7 @@ class SystemPromptDatabase:
         prompt.program_scores = new_program_scores
         prompt.fitness = new_fitness
         self._update_archive(prompt)
-        self._update_best_prompt(prompt)
+        self._update_best_prompt()
 
     @prompt_db_retry()
     def get_best_prompt(self) -> Optional[SystemPrompt]:
@@ -1120,25 +1126,50 @@ class SystemPromptDatabase:
         self.conn.commit()
 
     @prompt_db_retry()
-    def _update_best_prompt(self, prompt: SystemPrompt) -> None:
-        """Update the best prompt tracking."""
-        current_best = None
-        if self.best_prompt_id:
-            current_best = self.get(self.best_prompt_id)
+    def _update_best_prompt(self) -> None:
+        """Track the best of all stored prompts.
 
-        if current_best is None or self._is_better(prompt, current_best):
-            self.best_prompt_id = prompt.id
-            if not self.read_only:
-                self._update_metadata_in_db("best_prompt_id", self.best_prompt_id)
+        Every prompt is compared, not only the one just written: the tracked
+        best can lose fitness (failed trials, a percentile recomputation) and
+        must then give way to a prompt that has not changed since.
+        """
+        if not self.cursor:
+            raise ConnectionError("Prompt DB not connected.")
+        self.cursor.execute(
+            """
+            SELECT id, fitness, program_count, correct_program_count, timestamp
+            FROM system_prompts
+            """
+        )
+        candidates = {
+            row["id"]: SystemPrompt(
+                id=row["id"],
+                prompt_text="",
+                fitness=row["fitness"],
+                program_count=row["program_count"],
+                correct_program_count=row["correct_program_count"] or 0,
+                timestamp=row["timestamp"],
+            )
+            for row in self.cursor.fetchall()
+        }
+        current_best = candidates.get(self.best_prompt_id or "")
+        best = current_best
+        for candidate in candidates.values():
+            if best is None or self._is_better(candidate, best):
+                best = candidate
+        if best is None or best.id == self.best_prompt_id:
+            return
 
-            log_msg = f"New best prompt: {prompt.id[:8]}..."
-            if current_best:
-                log_msg += (
-                    f" (fitness: {current_best.fitness:.4f} -> {prompt.fitness:.4f})"
-                )
-            else:
-                log_msg += f" (fitness: {prompt.fitness:.4f})"
-            logger.info(log_msg)
+        self.best_prompt_id = best.id
+        if not self.read_only:
+            self._update_metadata_in_db("best_prompt_id", self.best_prompt_id)
+
+        log_msg = f"New best prompt: {best.id[:8]}..."
+        if current_best:
+            log_msg += f" (fitness: {current_best.fitness:.4f} -> {best.fitness:.4f})"
+        else:
+            log_msg += f" (fitness: {best.fitness:.4f})"
+        logger.info(log_msg)
 
     @prompt_db_retry()
     def get_prompts_by_generation(self, generation: int) -> List[SystemPrompt]:
@@ -1274,6 +1305,7 @@ class SystemPromptDatabase:
             )
 
         self.conn.commit()
+        self._update_best_prompt()
         logger.info("Percentile recomputation complete")
 
     def save(self, path: Optional[str] = None) -> None:

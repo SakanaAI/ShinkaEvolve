@@ -159,6 +159,11 @@ def _database_with_earlier_rule_fitness(tmp_path):
     db.cursor.execute(
         "UPDATE system_prompts SET fitness = total_percentile / correct_program_count"
     )
+    db.cursor.execute(
+        "INSERT OR REPLACE INTO prompt_metadata_store (key, value) "
+        "VALUES ('best_prompt_id', ?)",
+        (lucky.id,),
+    )
     db.conn.commit()
     db.close()
     return db_path, lucky, steady
@@ -509,6 +514,7 @@ class TestSystemPromptDatabase:
         try:
             assert db.get(lucky.id).fitness == pytest.approx(0.09)  # 3.6 / 40
             assert db.get(steady.id).fitness == pytest.approx(0.6)
+            assert db.get_best_prompt().id == steady.id
 
             # The evolved prompt takes the place of the worse prompt, which is
             # the lucky one on the current scale and was the steady one before.
@@ -572,6 +578,46 @@ class TestSystemPromptDatabase:
         best = memory_db.get_best_prompt()
         assert best is not None
         assert best.id == prompt2.id
+
+    def test_best_prompt_gives_way_once_its_failed_trials_pull_it_down(self, memory_db):
+        steady = create_system_prompt("Steady")
+        fading = create_system_prompt("Fading")
+        memory_db.add(steady)
+        memory_db.add(fading)
+        for _ in range(3):
+            memory_db.update_fitness(steady.id, percentile=0.6)
+        for _ in range(3):
+            memory_db.update_fitness(fading.id, percentile=0.9)
+        assert memory_db.get_best_prompt().id == fading.id
+
+        # Only the fading prompt is written from here on.
+        for _ in range(3):
+            memory_db.update_fitness(fading.id, percentile=0.0, correct=False)
+
+        assert memory_db.get(fading.id).fitness == pytest.approx(0.45)
+        assert memory_db.get_best_prompt().id == steady.id
+
+    def test_best_prompt_follows_a_percentile_recomputation(self, memory_db):
+        early = create_system_prompt("Early")
+        late = create_system_prompt("Late")
+        memory_db.add(early)
+        memory_db.add(late)
+        for index in range(3):
+            memory_db.update_fitness(
+                early.id, percentile=0.9, program_id=f"early-{index}", program_score=1.0
+            )
+            memory_db.update_fitness(
+                late.id, percentile=0.6, program_id=f"late-{index}", program_score=2.0
+            )
+        assert memory_db.get_best_prompt().id == early.id
+
+        # Against the whole population the early programs beat nothing.
+        scores = {f"early-{index}": 1.0 for index in range(3)}
+        scores.update({f"late-{index}": 2.0 for index in range(3)})
+        memory_db.recompute_all_percentiles(list(scores.values()), scores)
+
+        assert memory_db.get(early.id).fitness == 0.0
+        assert memory_db.get_best_prompt().id == late.id
 
     def test_prompt_lineage(self, memory_db):
         """Test getting prompt lineage."""
