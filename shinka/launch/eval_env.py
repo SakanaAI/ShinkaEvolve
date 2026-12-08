@@ -9,7 +9,7 @@ code runs as the same user and can still read files that hold credentials.
 """
 
 import os
-from typing import Collection, Dict, Mapping
+from typing import Collection, Dict, List, Mapping
 
 from shinka.env import SKIP_DOTENV_ENV
 
@@ -49,6 +49,18 @@ def _comparable(name: str) -> str:
     return name.upper() if _NAMES_IGNORE_CASE else name
 
 
+def withheld_variables(
+    launcher_env: Mapping[str, str], passthrough: Collection[str]
+) -> List[str]:
+    """Names of the launcher's variables an evaluation starts without, sorted."""
+    kept = {_comparable(name) for name in passthrough}
+    return sorted(
+        name
+        for name in launcher_env
+        if is_provider_credential(name) and _comparable(name) not in kept
+    )
+
+
 def evaluation_env(
     launcher_env: Mapping[str, str], passthrough: Collection[str]
 ) -> Dict[str, str]:
@@ -57,11 +69,9 @@ def evaluation_env(
     Variables named in ``passthrough`` are kept, for an evaluator that calls a
     model itself.
     """
-    kept = {_comparable(name) for name in passthrough}
+    withheld = set(withheld_variables(launcher_env, passthrough))
     env = {
-        name: value
-        for name, value in launcher_env.items()
-        if _comparable(name) in kept or not is_provider_credential(name)
+        name: value for name, value in launcher_env.items() if name not in withheld
     }
     env[SKIP_DOTENV_ENV] = "1"
     return env

@@ -1,6 +1,7 @@
 """Local evaluation processes start without the launcher's provider credentials."""
 
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any, Dict, List
@@ -11,10 +12,15 @@ from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
 
 import shinka.launch.eval_env as eval_env_module
+import shinka.launch.scheduler as scheduler_module
 from shinka.configs import config_root
 from shinka.env import SKIP_DOTENV_ENV, load_shinka_dotenv
 from shinka.launch import JobScheduler, LocalJobConfig
-from shinka.launch.eval_env import evaluation_env, is_provider_credential
+from shinka.launch.eval_env import (
+    evaluation_env,
+    is_provider_credential,
+    withheld_variables,
+)
 
 CREDENTIALS = [
     "OPENAI_API_KEY",
@@ -256,3 +262,109 @@ def test_local_evaluation_process_keeps_the_credentials_passed_through(
     assert env["OPENAI_API_KEY"] == "from-launcher"
     assert "AWS_SECRET_ACCESS_KEY" not in env
     assert "ANTHROPIC_API_KEY" not in env
+
+
+def test_withheld_variables_are_the_credentials_not_passed_through() -> None:
+    launcher_env = {
+        "PATH": "/bin",
+        "OPENAI_API_KEY": "secret",
+        "AWS_SECRET_ACCESS_KEY": "secret",
+        "ANTHROPIC_API_KEY": "secret",
+    }
+
+    withheld = withheld_variables(launcher_env, ["ANTHROPIC_API_KEY"])
+
+    assert withheld == ["AWS_SECRET_ACCESS_KEY", "OPENAI_API_KEY"]
+    assert set(evaluation_env(launcher_env, ["ANTHROPIC_API_KEY"])) == {
+        "PATH",
+        "ANTHROPIC_API_KEY",
+        SKIP_DOTENV_ENV,
+    }
+
+
+def _set_launcher_credentials(
+    monkeypatch: pytest.MonkeyPatch, credentials: Dict[str, str]
+) -> None:
+    """Leave this process with exactly these provider credentials."""
+    for name in list(os.environ):
+        if is_provider_credential(name):
+            monkeypatch.delenv(name)
+    for name, value in credentials.items():
+        monkeypatch.setenv(name, value)
+
+
+def _passthrough_messages(caplog: pytest.LogCaptureFixture) -> List[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if "eval_env_passthrough" in record.getMessage()
+    ]
+
+
+def _scheduler_setup_log(
+    caplog: pytest.LogCaptureFixture, passthrough: List[str]
+) -> List[logging.LogRecord]:
+    """What setting up a local scheduler logs about the evaluation environment."""
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=scheduler_module.__name__):
+        scheduler = JobScheduler(
+            "local", LocalJobConfig(eval_env_passthrough=passthrough)
+        )
+        scheduler.shutdown()
+    return _passthrough_messages(caplog)
+
+
+def test_scheduler_setup_names_the_variables_it_withholds(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _set_launcher_credentials(
+        monkeypatch,
+        {
+            "OPENAI_API_KEY": "sk-value-that-must-not-be-logged",
+            "WANDB_API_KEY": "wandb-value-that-must-not-be-logged",
+            "GEMINI_API_KEY": "kept-value-that-must-not-be-logged",
+        },
+    )
+
+    records = _scheduler_setup_log(caplog, ["GEMINI_API_KEY"])
+
+    assert len(records) == 1
+    message = records[0].getMessage()
+    assert records[0].levelno == logging.INFO
+    assert "OPENAI_API_KEY, WANDB_API_KEY" in message
+    assert "GEMINI_API_KEY" not in message  # passed through, so not withheld
+    assert "must-not-be-logged" not in caplog.text
+
+
+def test_scheduler_setup_logs_nothing_when_nothing_is_withheld(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _set_launcher_credentials(monkeypatch, {"OPENAI_API_KEY": "secret"})
+    assert _scheduler_setup_log(caplog, ["OPENAI_API_KEY"]) == []
+
+    _set_launcher_credentials(monkeypatch, {})
+    assert _scheduler_setup_log(caplog, []) == []
+
+
+def test_withheld_variables_are_logged_once_and_not_per_evaluation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    evaluator = tmp_path / "evaluate.py"
+    evaluator.write_text(EVALUATOR)
+    _set_launcher_credentials(monkeypatch, {"OPENAI_API_KEY": "secret"})
+    monkeypatch.chdir(tmp_path)
+
+    with caplog.at_level(logging.INFO, logger=scheduler_module.__name__):
+        scheduler = JobScheduler(
+            "local", LocalJobConfig(eval_program_path=str(evaluator))
+        )
+        try:
+            for generation in range(2):
+                program = tmp_path / f"gen_{generation}" / "main.py"
+                program.parent.mkdir()
+                program.write_text("x = 1\n")
+                scheduler.run(str(program), str(program.parent / "results"))
+        finally:
+            scheduler.shutdown()
+
+    assert len(_passthrough_messages(caplog)) == 1

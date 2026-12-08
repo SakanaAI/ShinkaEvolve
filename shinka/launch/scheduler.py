@@ -12,7 +12,7 @@ from uuid import uuid4
 from .local import submit as submit_local, monitor as monitor_local
 from .local import monitor_evaluation as monitor_local_evaluation
 from .local import ProcessWithLogging
-from .eval_env import evaluation_env
+from .eval_env import evaluation_env, withheld_variables
 from .fatal_signals import kill_evaluators_on_fatal_signals
 from .job_config import (
     JobConfig,
@@ -96,6 +96,7 @@ class JobScheduler:
             # Hooked now and again before each evaluation: an application may
             # add and remove a handler of its own, which leaves the default.
             kill_evaluators_on_fatal_signals()
+            self._log_withheld_variables()
         elif self.job_type in SLURM_JOB_TYPES:
             self.monitor = monitor_slurm
         else:
@@ -181,6 +182,19 @@ class JobScheduler:
         """This process's environment without provider credentials."""
         assert isinstance(self.config, LocalJobConfig)
         return evaluation_env(os.environ, self.config.eval_env_passthrough)
+
+    def _log_withheld_variables(self) -> None:
+        """Say once, by name, which variables local evaluations start without."""
+        if not isinstance(self.config, LocalJobConfig):
+            return
+        withheld = withheld_variables(os.environ, self.config.eval_env_passthrough)
+        if withheld:
+            logger.info(
+                "Local evaluations start without these credential variables: %s. "
+                "An evaluator that needs one gets it when the job config names "
+                "it in eval_env_passthrough.",
+                ", ".join(withheld),
+            )
 
     @property
     def longest_successful_runtime(self) -> Optional[float]:
