@@ -13,6 +13,7 @@ from shinka.database import DatabaseConfig, ProgramDatabase
 from shinka.database.prompt_dbase import create_system_prompt
 from shinka.llm.llm import AsyncLLMClient
 from shinka.llm.providers.errors import BilledCancellationError, EmptyResponseError
+from cancellation_test_utils import observing_cancellation
 
 
 @pytest.mark.parametrize("patch_type", ["diff", "full"])
@@ -63,12 +64,17 @@ def test_prompt_cancellation_books_carried_client_bill(
                 patch_type_probs=[1.0],
             )
             monkeypatch.setattr(llm_module, "query_async", provider)
-            task = asyncio.create_task(runner._maybe_evolve_prompt())
+            raised = []
+            task = asyncio.create_task(
+                observing_cancellation(runner._maybe_evolve_prompt(), raised)
+            )
             await asyncio.wait_for(billed.wait(), 2)
             task.cancel()
-            with pytest.raises(BilledCancellationError):
+            with pytest.raises(asyncio.CancelledError):
                 await task
             assert task.cancelled()
+            (cancellation,) = raised
+            assert isinstance(cancellation, BilledCancellationError)
             assert runner.prompt_api_cost == pytest.approx(3.3)
             assert runner.total_api_cost == pytest.approx(3.3)
             assert await runner._get_total_api_costs() == pytest.approx(3.3)
