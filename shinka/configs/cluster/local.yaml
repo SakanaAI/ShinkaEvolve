@@ -1,7 +1,8 @@
 job_config:
   _target_: shinka.launch.LocalJobConfig
   eval_program_path: ${distributed_job_config.eval_program_path}
-  eval_env_passthrough: ${local_eval_env_passthrough}
+  # Empty where the primary config does not define the setting.
+  eval_env_passthrough: ${oc.select:local_eval_env_passthrough,[]}
   
 evo_config:
   job_type: "local"

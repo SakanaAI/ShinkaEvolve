@@ -192,6 +192,33 @@ def test_hydra_local_job_keeps_what_the_task_evaluator_needs(
     assert type(job_config.eval_env_passthrough) is list
 
 
+@pytest.mark.parametrize(
+    "setting, expected",
+    [("", []), ("local_eval_env_passthrough: [OPENAI_API_KEY]\n", ["OPENAI_API_KEY"])],
+)
+def test_hydra_local_job_works_under_a_primary_config_of_the_users(
+    tmp_path: Path, setting: str, expected: List[str]
+) -> None:
+    """A primary config other than Shinka's need not define the setting."""
+    (tmp_path / "mine.yaml").write_text(
+        "defaults:\n"
+        "  - _self_\n"
+        "  - cluster@_global_: local\n"
+        "hydra:\n"
+        "  searchpath:\n"
+        "    - pkg://shinka.configs\n"
+        "distributed_job_config:\n"
+        "  eval_program_path: evaluate.py\n" + setting
+    )
+    with initialize_config_dir(version_base=None, config_dir=str(tmp_path)):
+        cfg = compose(config_name="mine")
+        job_config = instantiate(cfg.job_config)
+
+    assert isinstance(job_config, LocalJobConfig)
+    assert job_config.eval_env_passthrough == expected
+    assert type(job_config.eval_env_passthrough) is list
+
+
 def test_hydra_slurm_job_is_not_given_the_local_setting() -> None:
     with config_root() as configs:
         with initialize_config_dir(version_base=None, config_dir=str(configs)):
