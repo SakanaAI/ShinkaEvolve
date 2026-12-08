@@ -4562,9 +4562,6 @@ class ShinkaEvolveRunner:
                 model_name = llm_kwargs.get("model_name", "unknown")
                 self.llm_selection.update_submitted(model_name)
 
-            # A parent without an editable region fails every patch, whatever
-            # the answer says.
-            parent_is_editable = has_editable_region(parent_program.code)
             answer_rejected = False
             for patch_attempt in range(self.evo_config.max_patch_attempts):
                 # Query LLM for patch
@@ -4701,8 +4698,12 @@ class ShinkaEvolveRunner:
                     # Failure, try again
                     error_str = error_msg or "No changes applied"
                     # modified_code is None when no patch function gave a
-                    # verdict on the answer (see apply_patch_async).
-                    if modified_code is not None and parent_is_editable:
+                    # verdict on the answer (see apply_patch_async). A parent
+                    # without an editable region fails every patch, whatever
+                    # the answer says.
+                    if modified_code is not None and has_editable_region(
+                        parent_program.code
+                    ):
                         answer_rejected = True
 
                     # Save failed attempt data
