@@ -505,6 +505,29 @@ class TestSystemPromptDatabase:
         assert stored.total_percentile == pytest.approx(1.5)
         assert stored.fitness == pytest.approx(1.5 / 4)
 
+    def test_recompute_does_not_trust_a_trial_count_below_the_scored_programs(
+        self, memory_db
+    ):
+        """A damaged program_count must not push the mean above a percentile."""
+        prompt = create_system_prompt("Prompt")
+        memory_db.add(prompt)
+        for program_id, score in (("best", 3.0), ("middle", 2.0)):
+            memory_db.update_fitness(
+                prompt.id, percentile=0.5, program_id=program_id, program_score=score
+            )
+        memory_db.cursor.execute(
+            "UPDATE system_prompts SET program_count = 1 WHERE id = ?", (prompt.id,)
+        )
+        memory_db.conn.commit()
+
+        memory_db.recompute_all_percentiles(
+            [1.0, 2.0, 3.0], {"best": 3.0, "middle": 2.0, "other": 1.0}
+        )
+
+        stored = memory_db.get(prompt.id)
+        assert stored.total_percentile == pytest.approx(1.5)
+        assert stored.fitness == pytest.approx(0.75)  # over 2 programs, not 1 trial
+
     def test_fitness_stored_under_the_earlier_rule_is_rewritten_on_open(self, tmp_path):
         """A database written before failed trials counted, opened for writing."""
         db_path, lucky, steady = _database_with_earlier_rule_fitness(tmp_path)
