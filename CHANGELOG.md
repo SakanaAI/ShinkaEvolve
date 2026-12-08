@@ -19,11 +19,19 @@ All notable changes to `shinka-evolve` are documented in this file.
 
 ### Changed
 
+- Start local evaluation processes without provider credentials in PR #254.
+  An evaluator that needs a withheld variable (an LLM judge, `WANDB_API_KEY`,
+  AWS keys for S3) fails until the run names it in
+  `LocalJobConfig.eval_env_passthrough`, or in `local_eval_env_passthrough` for
+  a Hydra task, as `novelty_generator` does for its Bedrock judge. The launcher
+  logs once which variables it withholds. See the Security entry below.
 - Speed up SEARCH-not-found hints in PR #244 by skipping candidate blocks
   that cannot beat the best match. Thanks to @ixchio for the optimization
   and regression tests.
 - Refresh the locked dependency versions in `uv.lock` through the weekly
-  `Lockfile Refresh` workflow in PR #246.
+  `Lockfile Refresh` workflow in PRs #246 and #255. `httpx2` and `httpcore2`
+  are locked at 2.18.1: 2.18.0 made OpenAI and Anthropic calls fail behind a
+  legacy internal CA on Linux with Python 3.11 and 3.12.
 - `shinka_visualize` listens on `127.0.0.1` by default in PR #228. Use `--host`
   to listen elsewhere; an SSH tunnel that reaches the server over the network
   (`-L 8888:compute-node:8888` through a login node) needs it. `--db` must name
@@ -94,6 +102,17 @@ All notable changes to `shinka-evolve` are documented in this file.
 
 ### Fixed
 
+- Count failed trials in system prompt fitness in PR #253. A prompt's fitness
+  is the sum of its correct programs' percentiles divided by all its trials,
+  where it was the mean over correct programs only, so one early good program
+  no longer outweighs any number of later failures. Stored fitness from an
+  earlier database is rewritten when a run opens it, and the tracked best
+  prompt gives way once its fitness drops below another's.
+- Count a patch request whose answer gave no program as a failed trial of the
+  system prompt it used in PR #253. A prompt whose patches never apply no
+  longer keeps its cold-start bonus. A request nothing answered, an endpoint
+  error, a novelty rejection and a parent without an editable region leave the
+  prompt alone.
 - Count failed program evaluations toward prompt exploration in PR #245. A
   system prompt whose programs all fail no longer keeps its cold-start bonus:
   the warm-up threshold and the UCB exploration bonus use the number of
@@ -248,6 +267,16 @@ All notable changes to `shinka-evolve` are documented in this file.
 
 ### Security
 
+- Keep provider credentials out of local evaluation processes in PR #254.
+  Candidate code runs in the evaluation process, and what it prints is stored
+  and shown to the models. The process no longer gets variables whose names end
+  in `_API_KEY` or the AWS, Anthropic and OpenAI token variables, and it runs
+  with `SHINKA_SKIP_DOTENV=1` so that importing `shinka` does not load `.env`
+  again. This lowers accidental exposure; it is not a sandbox: candidates run
+  as the same user and can still read `.env` files and, on Linux, the
+  environment of the Shinka process. Slurm jobs, keys under other names and an
+  `activate_script` login shell are not covered. Thanks to @khoap1220-hue for
+  the report and for testing the change on Windows.
 - Confine WebUI file access to the root directory after resolving symlinks in
   PR #228. `/plot_file` serves only images, only the UI's own assets are served
   statically, `Access-Control-Allow-Origin: *` is removed, and requests with a
