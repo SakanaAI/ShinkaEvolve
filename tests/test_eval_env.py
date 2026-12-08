@@ -153,6 +153,8 @@ def test_passthrough_ignores_case_where_the_platform_does(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     launcher_env = {"OPENAI_API_KEY": "secret"}
+    # Set for both halves: the flag is already true at import on Windows.
+    monkeypatch.setattr(eval_env_module, "_NAMES_IGNORE_CASE", False)
     assert "OPENAI_API_KEY" not in evaluation_env(launcher_env, ["openai_api_key"])
 
     monkeypatch.setattr(eval_env_module, "_NAMES_IGNORE_CASE", True)
@@ -407,6 +409,7 @@ def test_unset_passthrough_names_are_found(monkeypatch: pytest.MonkeyPatch) -> N
     launcher_env = {"OPENAI_API_KEY": "secret", "PATH": "/bin"}
     passthrough = ["OPENAI_API_KEY", "OPENAI_APIKEY", "openai_api_key", "OPENAI_APIKEY"]
 
+    monkeypatch.setattr(eval_env_module, "_NAMES_IGNORE_CASE", False)
     assert unset_passthrough(launcher_env, passthrough) == [
         "OPENAI_APIKEY",
         "openai_api_key",
