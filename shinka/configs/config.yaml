@@ -8,6 +8,9 @@ defaults:
 
 verbose: false
 results_dir: results
+# Withheld credential variables a local evaluation process keeps. A task whose
+# evaluator needs one (to call a model itself, for example) names it here.
+local_eval_env_passthrough: []
 run_name: ${now:%Y.%m.%d}${now:%H%M%S}
 
 output_dir: ${results_dir}/${exp_name}/${run_name}${variant_suffix}

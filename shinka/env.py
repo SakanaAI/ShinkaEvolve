@@ -1,13 +1,23 @@
+import os
 from typing import Optional
 from pathlib import Path
 
 from dotenv import load_dotenv
 
+# Set to "1" in evaluation processes: they inherit what the launcher loaded,
+# and loading the files again would bring back the credentials it left out.
+SKIP_DOTENV_ENV = "SHINKA_SKIP_DOTENV"
+
 
 def load_shinka_dotenv(
     package_root: Optional[Path] = None, cwd: Optional[Path] = None
 ) -> tuple[Path, ...]:
-    """Load package and launch-directory dotenv files, with launch-dir precedence."""
+    """Load package and launch-directory dotenv files, with launch-dir precedence.
+
+    Loads nothing where SHINKA_SKIP_DOTENV is "1".
+    """
+    if os.environ.get(SKIP_DOTENV_ENV) == "1":
+        return ()
     resolved_package_root = (
         package_root if package_root is not None else Path(__file__).resolve().parents[1]
     )

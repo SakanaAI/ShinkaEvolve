@@ -1,5 +1,13 @@
 novelty_generator_number_of_samples: 20
 
+# The evaluator calls the Bedrock judge below, so a local evaluation keeps the
+# AWS credentials.
+local_eval_env_passthrough:
+  - "AWS_ACCESS_KEY_ID"
+  - "AWS_SECRET_ACCESS_KEY"
+  - "AWS_SESSION_TOKEN"
+  - "AWS_BEARER_TOKEN_BEDROCK"
+
 evaluate_function:
   _target_: examples.novelty_generator.evaluate.evaluate_with_lm_judge
   program_path: ???
