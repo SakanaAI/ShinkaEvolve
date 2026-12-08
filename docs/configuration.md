@@ -447,7 +447,7 @@ complete CLI configuration.
 | `conda_env` | `Optional[str]` | `None` | Optional conda env for local execution. |
 | `activate_script` | `Optional[str]` | `None` | Optional sourceable env script, e.g. `.venv/bin/activate`. |
 | `python_executable` | `Optional[str]` | `None` | Interpreter that runs the evaluation script. `None` uses the interpreter running Shinka. Ignored when `conda_env` or `activate_script` is set. |
-| `eval_env_passthrough` | `List[str]` | `[]` | Provider credential variables the evaluation process keeps, e.g. `["OPENAI_API_KEY"]`. See [Credentials in local evaluation processes](#credentials-in-local-evaluation-processes). |
+| `eval_env_passthrough` | `List[str]` | `[]` | Withheld credential variables the evaluation process keeps, e.g. `["OPENAI_API_KEY"]` or `["WANDB_API_KEY"]`. See [Credentials in local evaluation processes](#credentials-in-local-evaluation-processes). |
 
 ### Credentials in local evaluation processes
 
@@ -465,8 +465,16 @@ provider credentials of the Shinka process:
   evaluator does not load the `.env` files again. Processes the evaluator
   starts inherit the setting.
 
+When the local scheduler is set up, Shinka logs once which of these variables
+are set in its own environment and therefore withheld. It logs their names,
+never their values.
+
 An evaluator that calls a model itself (an LLM judge, for example) needs its
-key. Name the variables it uses:
+key. The rule goes by name, so it also withholds keys an evaluator may use for
+something other than a model call: `WANDB_API_KEY` for experiment tracking, or
+the AWS keys for reading data from S3. Without them such an evaluator fails,
+or a client can fall back to other credentials it finds (an AWS profile, an
+instance role). Name every withheld variable the evaluator uses:
 
 ```python
 LocalJobConfig(
@@ -477,7 +485,9 @@ LocalJobConfig(
 
 or `--set 'job.eval_env_passthrough=["OPENAI_API_KEY"]'` on the command line.
 With `shinka_launch`, a task sets `local_eval_env_passthrough`; the
-`novelty_generator` task does so for its Bedrock judge.
+`novelty_generator` task does so for its Bedrock judge. Shinka warns at setup
+about a name that is not set in its environment (a misspelling, or the wrong
+case on Linux and macOS), because such a name passes nothing on.
 
 This lowers what a candidate sees by accident; it is not a sandbox. Candidate
 code runs as your user, so it can still read a `.env` file, other credential
@@ -485,12 +495,22 @@ files, and on Linux the environment of the Shinka process under `/proc`. Run
 Shinka in a container or under a separate account when you do not trust the
 models that write the candidates. Also not covered:
 
-- A key in a variable of another name, such as a local endpoint's
-  `?api_key_env=VLLM_TOKEN`. Use a name ending in `_API_KEY`.
+- A key in a variable of another name. Only the names above are withheld, so
+  these stay: a local endpoint's `?api_key_env=VLLM_TOKEN` (use a name ending
+  in `_API_KEY`), a bare `API_KEY`, `OPENAI_KEY`, names ending in `_API_KEYS`,
+  and other names ending in `_TOKEN` (`HF_TOKEN`, `GITHUB_TOKEN`,
+  `REPLICATE_API_TOKEN`, `AZURE_OPENAI_AD_TOKEN`,
+  `AWS_CONTAINER_AUTHORIZATION_TOKEN`).
 - An `activate_script`, which runs in a login shell: credentials exported by
   the script or by `~/.profile` come back. The same holds for a conda
   environment that exports them.
-- Slurm jobs. They start with the environment of the submitting shell.
+- An evaluation interpreter with an older Shinka. `conda_env`,
+  `python_executable` and the environment of an `activate_script` can hold a
+  Shinka release that does not know `SHINKA_SKIP_DOTENV`. Importing it loads
+  the `.env` files again and brings their keys back. Update Shinka in that
+  environment.
+- Slurm jobs. They inherit the environment of the Shinka process, including
+  the keys it loaded from `.env`.
 
 `SlurmDockerJobConfig` adds:
 

@@ -67,7 +67,7 @@ class LocalJobConfig(JobConfig):
     conda_env: Optional[str] = None
     activate_script: Optional[str] = None
     python_executable: Optional[str] = None
-    # Provider credential variables the evaluation process keeps. It starts
+    # Withheld credential variables the evaluation process keeps. It starts
     # without the others (see shinka.launch.eval_env).
     eval_env_passthrough: List[str] = field(default_factory=list)
 
