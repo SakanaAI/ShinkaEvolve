@@ -142,11 +142,35 @@ def test_passthrough_accepts_any_sequence_of_names() -> None:
 
 
 @pytest.mark.parametrize(
-    "value", ["OPENAI_API_KEY", ["OPENAI_API_KEY", ""], ["OPENAI_API_KEY", 3]]
+    "value",
+    [
+        "OPENAI_API_KEY",
+        ["OPENAI_API_KEY", ""],
+        ["OPENAI_API_KEY", 3],
+        {"OPENAI_API_KEY": "sk-value-that-must-not-be-shown"},
+        3,
+    ],
 )
 def test_passthrough_rejects_what_is_not_a_list_of_names(value: Any) -> None:
-    with pytest.raises(ValueError, match="eval_env_passthrough"):
+    with pytest.raises(ValueError, match="eval_env_passthrough") as raised:
         LocalJobConfig(eval_env_passthrough=value)
+    assert "must-not-be-shown" not in str(raised.value)
+
+
+def test_passthrough_of_none_is_empty() -> None:
+    """As for SlurmCondaJobConfig.modules: a key left empty in YAML is null."""
+    assert LocalJobConfig(eval_env_passthrough=None).eval_env_passthrough == []
+
+
+def test_hydra_local_job_takes_null_as_empty() -> None:
+    with config_root() as configs:
+        with initialize_config_dir(version_base=None, config_dir=str(configs)):
+            cfg = compose(
+                config_name="config", overrides=["local_eval_env_passthrough=null"]
+            )
+            job_config = instantiate(cfg.job_config)
+
+    assert job_config.eval_env_passthrough == []
 
 
 def test_passthrough_ignores_case_where_the_platform_does(

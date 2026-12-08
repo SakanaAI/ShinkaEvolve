@@ -1,7 +1,7 @@
 """Configuration of the jobs that evaluate candidate programs."""
 
 from dataclasses import dataclass, asdict, field
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Mapping
 
 from shinka.utils import parse_time_to_seconds
 
@@ -21,13 +21,30 @@ def _validate_activation_config(
 
 
 def _env_var_names(names: Any) -> List[str]:
-    """A list of environment variable names, from any sequence of them."""
+    """A list of environment variable names, from any sequence of them.
+
+    None means no names, as for the other optional lists of a job config.
+    """
+    if names is None:
+        return []
     if isinstance(names, (str, bytes)):
         raise ValueError(
             "eval_env_passthrough must be a list of variable names, "
             f"not the string {names!r}"
         )
-    names = list(names)
+    if isinstance(names, Mapping):
+        # Iterating it would take its keys and drop the values without a word.
+        raise ValueError(
+            "eval_env_passthrough must be a list of variable names, "
+            f"not a mapping with the keys {sorted(map(str, names))}"
+        )
+    try:
+        names = list(names)
+    except TypeError:
+        raise ValueError(
+            "eval_env_passthrough must be a list of variable names, "
+            f"not {type(names).__name__}"
+        ) from None
     for name in names:
         if not isinstance(name, str) or not name.strip():
             raise ValueError(
