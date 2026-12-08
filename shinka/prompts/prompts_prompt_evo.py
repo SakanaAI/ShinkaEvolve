@@ -329,7 +329,7 @@ def format_inspiration_prompts(
         parts.append(
             f"## Inspiration {i}\n"
             f"```\n{p.prompt_text}\n```\n"
-            f"Performance: fitness={p.fitness:.4f}, programs={p.program_count}"
+            f"Performance: fitness={p.fitness:.4f}, trials={p.program_count}"
         )
 
     return "\n\n".join(parts)

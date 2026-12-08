@@ -850,6 +850,9 @@ class TestPromptEvolutionPrompts:
         assert "Inspiration 2" in formatted
         assert "Inspiration 3" not in formatted
         assert "Performance: fitness=" in formatted
+        # program_count holds trials, failed requests included, not programs
+        assert "trials=5" in formatted
+        assert "programs=" not in formatted
 
 
 class TestEvolutionConfigPromptSettings:

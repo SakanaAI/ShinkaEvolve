@@ -138,7 +138,8 @@ class SystemPromptSampler:
             exploration_constant: UCB exploration constant (c)
             min_programs_for_fitness: Not used by sample(). The threshold comes
                 from SystemPromptConfig.min_programs_for_fitness and counts
-                evaluated programs, including failures
+                the prompt's trials: its evaluated programs, correct or not,
+                and its patch requests whose answer gave no program
             epsilon: Probability of random uniform sampling (0.0 to 1.0)
         """
         self.prompt_db = prompt_db
