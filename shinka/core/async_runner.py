@@ -70,7 +70,7 @@ from shinka.edit.async_apply import (
     get_code_embedding_async,
     write_file_async,
 )
-from shinka.edit import summarize_diff
+from shinka.edit import has_editable_region, summarize_diff
 from shinka.core.sampler import PromptSampler
 from shinka.core.summarizer import MetaSummarizer
 from shinka.core.async_summarizer import AsyncMetaSummarizer
@@ -1937,7 +1937,7 @@ class ShinkaEvolveRunner:
     async def _update_prompt_fitness(
         self,
         prompt_id: Optional[str],
-        program_id: str,
+        program_id: Optional[str],
         program_score: float,
         improvement: float,
         correct: bool = True,
@@ -1946,16 +1946,17 @@ class ShinkaEvolveRunner:
         Update the fitness of a prompt based on program performance.
 
         Uses percentile-based fitness which is scale-invariant and automatically
-        adjusts for performance saturation. A prompt's fitness represents the
-        average percentile rank of programs generated with it.
+        adjusts for performance saturation. A prompt's fitness is the mean
+        percentile rank over all its trials, where a failed trial counts as 0.
 
         Args:
             prompt_id: ID of the prompt used to generate the program
-            program_id: ID of the generated program
+            program_id: ID of the generated program, or None for a trial that
+                gave no program
             program_score: The absolute score of the program (combined_score)
             improvement: Score improvement (child_score - parent_score), kept for logging
-            correct: Whether the program was correct. Only correct programs
-                     contribute to fitness calculation.
+            correct: Whether the program was correct. An incorrect program
+                     adds no percentile and lowers the fitness.
         """
         if not prompt_id or not self.prompt_db:
             return
@@ -1999,6 +2000,32 @@ class ShinkaEvolveRunner:
 
         except Exception as e:
             logger.error(f"Failed to update prompt fitness: {e}")
+
+    async def _record_failed_prompt_trial(self, meta_patch_data: Dict[str, Any]) -> None:
+        """Count a patch request that gave no program as a failed trial of its prompt.
+
+        Only a request with an answer the patch step turned down counts (see
+        "answer_rejected" in _run_patch_async). A request nothing answered (an
+        outage, a rate limit, an unreachable endpoint) or one that failed for
+        a reason outside the answer says nothing about the prompt and leaves
+        it alone.
+
+        The prompt side-effect lock is not taken: it is held across the LLM
+        call of a prompt evolution, and this update does not await between
+        reading and writing the prompt's row.
+        """
+        prompt_id = meta_patch_data.get("system_prompt_id")
+        if not prompt_id or not self.evo_config.evolve_prompts:
+            return
+        if not meta_patch_data.get("answer_rejected"):
+            return
+        await self._update_prompt_fitness(
+            prompt_id,
+            None,
+            program_score=0.0,
+            improvement=0.0,
+            correct=False,
+        )
 
     def _schedule_prompt_percentile_recompute(self, recompute_interval: int) -> None:
         """Debounce global prompt percentile recomputation onto a background task."""
@@ -3457,6 +3484,7 @@ class ShinkaEvolveRunner:
                                 or meta_patch_data.get("error_attempt")
                                 or "Patch generation failed before evaluation"
                             )
+                            await self._record_failed_prompt_trial(meta_patch_data)
                             if endpoint_failed:
                                 # Another model of the pool may still be reachable.
                                 failed_models.add(meta_patch_data.get("model_name"))
@@ -4534,6 +4562,7 @@ class ShinkaEvolveRunner:
                 model_name = llm_kwargs.get("model_name", "unknown")
                 self.llm_selection.update_submitted(model_name)
 
+            answer_rejected = False
             for patch_attempt in range(self.evo_config.max_patch_attempts):
                 # Query LLM for patch
                 response = await self.llm.query(
@@ -4668,6 +4697,14 @@ class ShinkaEvolveRunner:
                 else:
                     # Failure, try again
                     error_str = error_msg or "No changes applied"
+                    # modified_code is None when no patch function gave a
+                    # verdict on the answer (see apply_patch_async). A parent
+                    # without an editable region fails every patch, whatever
+                    # the answer says.
+                    if modified_code is not None and has_editable_region(
+                        parent_program.code
+                    ):
+                        answer_rejected = True
 
                     # Save failed attempt data
                     await self._save_patch_attempt_async(
@@ -4708,6 +4745,11 @@ class ShinkaEvolveRunner:
                 **llm_kwargs,
                 "llm_result": response.to_dict() if "response" in locals() and response else None,
                 "non_retryable": bool(output_limit_error),
+                # Whether a patch function turned an answer of this request
+                # down, and the parent had a region to edit: the answer is why
+                # there is no program. False for a request nothing answered
+                # and for a patch step that failed on its own.
+                "answer_rejected": answer_rejected,
             }
 
             # No usable patch: a failed proposal for the LLM selection. Its

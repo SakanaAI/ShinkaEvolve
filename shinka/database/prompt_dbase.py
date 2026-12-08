@@ -89,6 +89,11 @@ def prompt_db_retry(max_retries=5, initial_delay=0.1, backoff_factor=2):
     return decorator
 
 
+def fitness_per_trial(total_percentile: float, trials: int) -> float:
+    """Mean percentile over every trial of a prompt; a failed trial counts as 0."""
+    return total_percentile / trials if trials > 0 else 0.0
+
+
 @dataclass
 class SystemPromptConfig:
     """Configuration for SystemPromptDatabase."""
@@ -126,10 +131,10 @@ class SystemPrompt:
     timestamp: float = field(default_factory=time.time)
 
     # Fitness tracking (percentile-based)
-    program_count: int = 0  # Total number of programs generated with this prompt
-    correct_program_count: int = 0  # Number of correct programs (used for fitness)
+    program_count: int = 0  # Trials of this prompt, failed ones included
+    correct_program_count: int = 0  # Trials that gave a correct program
     total_percentile: float = 0.0  # Sum of percentiles from correct programs
-    fitness: float = 0.0  # Average percentile (0-1 scale, higher = better)
+    fitness: float = 0.0  # total_percentile / program_count (0-1, higher = better)
 
     # Raw data for percentile recomputation
     program_scores: List[float] = field(
@@ -196,14 +201,14 @@ class SystemPrompt:
         """Update fitness with a new program's percentile score.
 
         Uses percentile-based fitness which is scale-invariant and automatically
-        adjusts for performance saturation. Fitness represents the average
-        percentile rank of programs generated with this prompt.
+        adjusts for performance saturation. Fitness is the mean percentile rank
+        over all trials of this prompt, where a failed trial counts as 0.
 
         Args:
             percentile: The percentile score (0-1), representing what fraction
                        of all programs this program beats
-            correct: Whether the program was correct. Only correct programs
-                     contribute to fitness calculation.
+            correct: Whether the trial gave a correct program. A failed trial
+                     adds no percentile and lowers the fitness.
             improvement: Legacy improvement score (kept for backward compatibility)
             program_score: Raw program score (stored for percentile recomputation)
         """
@@ -213,8 +218,7 @@ class SystemPrompt:
             self.total_percentile += percentile
             self.total_improvement += improvement  # Keep for backward compat
             self.program_scores.append(program_score)  # Store for recomputation
-            if self.correct_program_count > 0:
-                self.fitness = self.total_percentile / self.correct_program_count
+        self.fitness = fitness_per_trial(self.total_percentile, self.program_count)
 
 
 class SystemPromptDatabase:
@@ -277,9 +281,13 @@ class SystemPromptDatabase:
 
         self.conn.row_factory = sqlite3.Row
         self.cursor = self.conn.cursor()
+        fitness_rewritten = False
         if not self.read_only:
             self._create_tables()
+            fitness_rewritten = self._bring_stored_fitness_to_trial_rule()
         self._load_metadata_from_db()
+        if fitness_rewritten:
+            self._update_best_prompt()
 
         count = self._count_prompts_in_db()
         logger.debug(f"SystemPrompt DB initialized with {count} prompts.")
@@ -426,6 +434,45 @@ class SystemPromptDatabase:
         logger.debug("SystemPrompt database tables and indices created.")
 
     @prompt_db_retry()
+    def _bring_stored_fitness_to_trial_rule(self) -> bool:
+        """Rewrite fitness values that were stored under the earlier rule.
+
+        Returns whether any value changed.
+
+        Fitness used to be the mean percentile over correct programs only. A
+        row written that way would be compared with rows under the current
+        rule (sampling, archive eviction) until its next update, so every row
+        is brought to fitness_per_trial before the database is used. The
+        trial count is the one recompute_all_percentiles uses for a row whose
+        program_count is damaged.
+
+        A row without a percentile sum is left as it is: its fitness is 0
+        already, or it predates percentile fitness and has nothing to
+        recompute from.
+        """
+        if not self.cursor or not self.conn:
+            raise ConnectionError("Prompt DB not connected.")
+        trials = "MAX(program_count, correct_program_count)"
+        self.cursor.execute(
+            f"""
+            UPDATE system_prompts
+            SET fitness = total_percentile / {trials}
+            WHERE total_percentile > 0
+              AND {trials} > 0
+              AND ABS(fitness - total_percentile / {trials}) > 1e-9
+            """
+        )
+        rewritten = self.cursor.rowcount
+        self.conn.commit()
+        if rewritten > 0:
+            logger.info(
+                "Rewrote the stored fitness of %s prompt(s) as the mean "
+                "percentile over all trials.",
+                rewritten,
+            )
+        return rewritten > 0
+
+    @prompt_db_retry()
     def _load_metadata_from_db(self):
         if not self.cursor:
             raise ConnectionError("Prompt DB cursor not available.")
@@ -552,7 +599,7 @@ class SystemPromptDatabase:
         self._update_archive(prompt, force=is_evolved)
 
         # Update best prompt tracking
-        self._update_best_prompt(prompt)
+        self._update_best_prompt()
 
         # Update generation tracking
         if prompt.generation > self.last_generation:
@@ -697,10 +744,11 @@ class SystemPromptDatabase:
 
         Uses the score: UCB = fitness + c * sqrt(log(N) / n)
         where:
-        - fitness: average percentile of correct programs generated by the prompt
+        - fitness: average percentile over the prompt's trials (failed ones count as 0)
         - c: exploration constant (higher = more exploration)
-        - N: total number of evaluated programs across archived prompts
-        - n: number of evaluated programs for this prompt, including failures
+        - N: total number of trials across archived prompts
+        - n: number of trials of this prompt: its evaluated programs, correct
+          or not, and its patch requests that gave no program
 
         With epsilon-greedy: with probability epsilon, sample uniformly at random
         instead of using UCB. This ensures exploration of the full archive.
@@ -818,16 +866,17 @@ class SystemPromptDatabase:
         Update the fitness of a prompt with a new program's percentile score.
 
         Uses percentile-based fitness which is scale-invariant and automatically
-        adjusts for performance saturation. A prompt's fitness represents the
-        average percentile rank of programs generated with it.
+        adjusts for performance saturation. A prompt's fitness is the mean
+        percentile rank over all its trials, where a failed trial counts as 0.
 
         Args:
             prompt_id: ID of the prompt to update
             percentile: The percentile score (0-1), representing what fraction
                        of all correct programs this program beats
-            program_id: Optional ID of the program to associate
-            correct: Whether the program was correct. Only correct programs
-                     contribute to fitness calculation.
+            program_id: Optional ID of the program to associate. None for a
+                       trial that gave no program.
+            correct: Whether the trial gave a correct program. A failed trial
+                     adds no percentile and lowers the fitness.
             improvement: Legacy improvement score (kept for backward compatibility)
             program_score: Raw program score (stored for percentile recomputation)
         """
@@ -849,17 +898,14 @@ class SystemPromptDatabase:
         new_total_improvement = prompt.total_improvement
         new_program_scores = prompt.program_scores.copy()
 
-        # Only update fitness-related values for correct programs
+        # Only a correct program adds a percentile
         if correct:
             new_correct_count += 1
             new_total_percentile += percentile
             new_total_improvement += improvement
             new_program_scores.append(program_score)
 
-        # Fitness is average percentile over correct programs only
-        new_fitness = (
-            new_total_percentile / new_correct_count if new_correct_count > 0 else 0.0
-        )
+        new_fitness = fitness_per_trial(new_total_percentile, new_count)
 
         # Update program_ids list
         new_program_ids = prompt.program_ids.copy()
@@ -912,7 +958,7 @@ class SystemPromptDatabase:
         prompt.program_scores = new_program_scores
         prompt.fitness = new_fitness
         self._update_archive(prompt)
-        self._update_best_prompt(prompt)
+        self._update_best_prompt()
 
     @prompt_db_retry()
     def get_best_prompt(self) -> Optional[SystemPrompt]:
@@ -1080,25 +1126,50 @@ class SystemPromptDatabase:
         self.conn.commit()
 
     @prompt_db_retry()
-    def _update_best_prompt(self, prompt: SystemPrompt) -> None:
-        """Update the best prompt tracking."""
-        current_best = None
-        if self.best_prompt_id:
-            current_best = self.get(self.best_prompt_id)
+    def _update_best_prompt(self) -> None:
+        """Track the best of all stored prompts.
 
-        if current_best is None or self._is_better(prompt, current_best):
-            self.best_prompt_id = prompt.id
-            if not self.read_only:
-                self._update_metadata_in_db("best_prompt_id", self.best_prompt_id)
+        Every prompt is compared, not only the one just written: the tracked
+        best can lose fitness (failed trials, a percentile recomputation) and
+        must then give way to a prompt that has not changed since.
+        """
+        if not self.cursor:
+            raise ConnectionError("Prompt DB not connected.")
+        self.cursor.execute(
+            """
+            SELECT id, fitness, program_count, correct_program_count, timestamp
+            FROM system_prompts
+            """
+        )
+        candidates = {
+            row["id"]: SystemPrompt(
+                id=row["id"],
+                prompt_text="",
+                fitness=row["fitness"],
+                program_count=row["program_count"],
+                correct_program_count=row["correct_program_count"] or 0,
+                timestamp=row["timestamp"],
+            )
+            for row in self.cursor.fetchall()
+        }
+        current_best = candidates.get(self.best_prompt_id or "")
+        best = current_best
+        for candidate in candidates.values():
+            if best is None or self._is_better(candidate, best):
+                best = candidate
+        if best is None or best.id == self.best_prompt_id:
+            return
 
-            log_msg = f"New best prompt: {prompt.id[:8]}..."
-            if current_best:
-                log_msg += (
-                    f" (fitness: {current_best.fitness:.4f} -> {prompt.fitness:.4f})"
-                )
-            else:
-                log_msg += f" (fitness: {prompt.fitness:.4f})"
-            logger.info(log_msg)
+        self.best_prompt_id = best.id
+        if not self.read_only:
+            self._update_metadata_in_db("best_prompt_id", self.best_prompt_id)
+
+        log_msg = f"New best prompt: {best.id[:8]}..."
+        if current_best:
+            log_msg += f" (fitness: {current_best.fitness:.4f} -> {best.fitness:.4f})"
+        else:
+            log_msg += f" (fitness: {best.fitness:.4f})"
+        logger.info(log_msg)
 
     @prompt_db_retry()
     def get_prompts_by_generation(self, generation: int) -> List[SystemPrompt]:
@@ -1151,8 +1222,9 @@ class SystemPromptDatabase:
         """
         Recompute percentile-based fitness for all prompts.
 
-        This recalculates each prompt's fitness as the average percentile of
-        its programs' scores relative to a reference population of scores.
+        This recalculates each prompt's fitness from the percentiles of its
+        correct programs' scores relative to a reference population of scores,
+        averaged over all trials of the prompt (a failed trial counts as 0).
 
         Args:
             all_program_scores: List of all correct program scores from the
@@ -1217,11 +1289,11 @@ class SystemPromptDatabase:
                     percentile = beats / num_other_programs
                     percentiles.append(percentile)
 
-            # Update prompt
+            # Update prompt. max() keeps a row whose trial count is damaged
+            # from being divided by fewer trials than it has scores.
             new_total_percentile = sum(percentiles)
-            new_fitness = (
-                new_total_percentile / len(percentiles) if percentiles else 0.0
-            )
+            trials = max(prompt.program_count, len(percentiles))
+            new_fitness = fitness_per_trial(new_total_percentile, trials)
 
             self.cursor.execute(
                 """
@@ -1233,6 +1305,7 @@ class SystemPromptDatabase:
             )
 
         self.conn.commit()
+        self._update_best_prompt()
         logger.info("Percentile recomputation complete")
 
     def save(self, path: Optional[str] = None) -> None:

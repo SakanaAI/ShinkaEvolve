@@ -86,6 +86,11 @@ async def apply_patch_async(
 
     Returns:
         Tuple of (modified_code, num_applied, output_path, error_msg, patch_txt, patch_path)
+
+        modified_code is None only when no patch function gave a verdict on
+        patch_str: the patch type is unknown or something raised (a file
+        could not be written, for example). A patch function that turns the
+        patch down returns the unchanged code with its error.
     """
     loop = asyncio.get_event_loop()
 

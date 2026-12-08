@@ -8,6 +8,8 @@ Tests cover:
 4. Integration with Program tracking
 """
 
+import sqlite3
+
 import pytest
 import tempfile
 import warnings
@@ -111,8 +113,8 @@ class TestSystemPromptDataclass:
         assert abs(prompt.fitness - 0.5333) < 0.01  # (0.5 + 0.8 + 0.3) / 3
         assert prompt.program_scores == [0.75, 0.95, 0.4]
 
-    def test_update_fitness_correct_only(self):
-        """Test that only correct programs contribute to fitness."""
+    def test_update_fitness_counts_a_failed_trial_as_zero(self):
+        """A failed trial adds no score and lowers the mean over all trials."""
         prompt = create_system_prompt(
             prompt_text="Test",
             generation=0,
@@ -126,12 +128,56 @@ class TestSystemPromptDataclass:
         assert prompt.fitness == 0.8
         assert prompt.program_scores == [0.9]
 
-        # Add an incorrect program - should not affect fitness or scores
-        prompt.update_fitness(percentile=0.0, correct=False, program_score=0.1)
+        # An incorrect program is a trial at percentile 0, whatever is passed in
+        prompt.update_fitness(percentile=0.7, correct=False, program_score=0.1)
         assert prompt.program_count == 2
         assert prompt.correct_program_count == 1  # Still 1
-        assert prompt.fitness == 0.8  # Unchanged
+        assert prompt.total_percentile == 0.8
+        assert prompt.fitness == 0.4  # 0.8 / 2
         assert prompt.program_scores == [0.9]  # No new score added
+
+    def test_update_fitness_is_zero_while_every_trial_failed(self):
+        prompt = create_system_prompt(prompt_text="Test")
+        for _ in range(3):
+            prompt.update_fitness(percentile=0.0, correct=False)
+        assert prompt.program_count == 3
+        assert prompt.fitness == 0.0
+
+
+def _database_with_earlier_rule_fitness(tmp_path):
+    """A prompt database whose fitness column holds the mean over correct programs."""
+    db_path = str(tmp_path / "prompts.sqlite")
+    db = SystemPromptDatabase(SystemPromptConfig(db_path=db_path, archive_size=2))
+    lucky = create_system_prompt("Lucky")
+    steady = create_system_prompt("Steady")
+    db.add(lucky)
+    db.add(steady)
+    for _ in range(10):
+        db.update_fitness(steady.id, percentile=0.6)
+    for trial in range(40):
+        db.update_fitness(lucky.id, percentile=0.9, correct=trial < 4)
+    db.cursor.execute(
+        "UPDATE system_prompts SET fitness = total_percentile / correct_program_count"
+    )
+    db.cursor.execute(
+        "INSERT OR REPLACE INTO prompt_metadata_store (key, value) "
+        "VALUES ('best_prompt_id', ?)",
+        (lucky.id,),
+    )
+    db.conn.commit()
+    db.close()
+    return db_path, lucky, steady
+
+
+def _stored_fitness(db_path: str, prompt_id: str) -> float:
+    conn = sqlite3.connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT fitness FROM system_prompts WHERE id = ?", (prompt_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return row[0]
 
 
 class TestSystemPromptDatabase:
@@ -390,6 +436,151 @@ class TestSystemPromptDatabase:
 
         assert selections == {parent.id, mutation.id}
 
+    def test_failed_trials_lower_stored_fitness(self, memory_db):
+        prompt = create_system_prompt("Prompt")
+        memory_db.add(prompt)
+        memory_db.update_fitness(prompt.id, percentile=0.9, program_score=2.0)
+        for _ in range(3):
+            memory_db.update_fitness(prompt.id, percentile=0.0, correct=False)
+
+        stored = memory_db.get(prompt.id)
+        assert stored.program_count == 4
+        assert stored.correct_program_count == 1
+        assert stored.total_percentile == pytest.approx(0.9)
+        assert stored.fitness == pytest.approx(0.9 / 4)
+        assert stored.program_scores == [2.0]
+
+    def test_stored_fitness_matches_the_dataclass_rule(self, memory_db):
+        prompt = create_system_prompt("Prompt")
+        memory_db.add(prompt)
+        local = create_system_prompt("Prompt")
+        trials = [(0.9, True), (0.0, False), (0.4, True), (0.0, False), (0.0, False)]
+        for percentile, correct in trials:
+            memory_db.update_fitness(prompt.id, percentile=percentile, correct=correct)
+            local.update_fitness(percentile=percentile, correct=correct)
+            assert memory_db.get(prompt.id).fitness == pytest.approx(local.fitness)
+        assert local.fitness == pytest.approx(1.3 / 5)
+
+    def test_one_early_success_does_not_outweigh_later_failures(self, memory_db):
+        lucky = create_system_prompt("Lucky")
+        steady = create_system_prompt("Steady")
+        memory_db.add(lucky)
+        memory_db.add(steady)
+        memory_db.update_fitness(lucky.id, percentile=0.95)
+        for _ in range(memory_db.config.min_programs_for_fitness):
+            memory_db.update_fitness(steady.id, percentile=0.6)
+
+        selections = []
+        for _ in range(300):
+            selected = memory_db.sample(epsilon=0.0)
+            selections.append(selected.id)
+            if selected.id == lucky.id:
+                memory_db.update_fitness(lucky.id, percentile=0.0, correct=False)
+            else:
+                memory_db.update_fitness(steady.id, percentile=0.6)
+
+        assert selections.count(steady.id) > 0.8 * len(selections)
+        assert memory_db.get(lucky.id).fitness < memory_db.get(steady.id).fitness
+
+    def test_recompute_averages_over_all_trials(self, memory_db):
+        prompt = create_system_prompt("Prompt")
+        memory_db.add(prompt)
+        memory_db.update_fitness(
+            prompt.id, percentile=0.5, program_id="best", program_score=3.0
+        )
+        memory_db.update_fitness(
+            prompt.id, percentile=0.5, program_id="middle", program_score=2.0
+        )
+        for failed in ("failed-1", "failed-2"):
+            memory_db.update_fitness(
+                prompt.id, percentile=0.0, program_id=failed, correct=False
+            )
+
+        # "best" beats both other correct programs, "middle" beats one of two.
+        memory_db.recompute_all_percentiles(
+            [1.0, 2.0, 3.0], {"best": 3.0, "middle": 2.0, "other": 1.0}
+        )
+
+        stored = memory_db.get(prompt.id)
+        assert stored.total_percentile == pytest.approx(1.5)
+        assert stored.fitness == pytest.approx(1.5 / 4)
+
+    def test_recompute_does_not_trust_a_trial_count_below_the_scored_programs(
+        self, memory_db
+    ):
+        """A damaged program_count must not push the mean above a percentile."""
+        prompt = create_system_prompt("Prompt")
+        memory_db.add(prompt)
+        for program_id, score in (("best", 3.0), ("middle", 2.0)):
+            memory_db.update_fitness(
+                prompt.id, percentile=0.5, program_id=program_id, program_score=score
+            )
+        memory_db.cursor.execute(
+            "UPDATE system_prompts SET program_count = 1 WHERE id = ?", (prompt.id,)
+        )
+        memory_db.conn.commit()
+
+        memory_db.recompute_all_percentiles(
+            [1.0, 2.0, 3.0], {"best": 3.0, "middle": 2.0, "other": 1.0}
+        )
+
+        stored = memory_db.get(prompt.id)
+        assert stored.total_percentile == pytest.approx(1.5)
+        assert stored.fitness == pytest.approx(0.75)  # over 2 programs, not 1 trial
+
+    def test_fitness_stored_under_the_earlier_rule_is_rewritten_on_open(self, tmp_path):
+        """A database written before failed trials counted, opened for writing."""
+        db_path, lucky, steady = _database_with_earlier_rule_fitness(tmp_path)
+        assert _stored_fitness(db_path, lucky.id) == pytest.approx(0.9)
+
+        db = SystemPromptDatabase(SystemPromptConfig(db_path=db_path, archive_size=2))
+        try:
+            assert db.get(lucky.id).fitness == pytest.approx(0.09)  # 3.6 / 40
+            assert db.get(steady.id).fitness == pytest.approx(0.6)
+            assert db.get_best_prompt().id == steady.id
+
+            # The evolved prompt takes the place of the worse prompt, which is
+            # the lucky one on the current scale and was the steady one before.
+            child = create_system_prompt("Child", parent_id=steady.id, generation=1)
+            db.add(child)
+            assert {p.id for p in db.get_archive()} == {steady.id, child.id}
+        finally:
+            db.close()
+        assert _stored_fitness(db_path, lucky.id) == pytest.approx(0.09)
+
+    def test_read_only_open_leaves_earlier_rule_fitness_untouched(self, tmp_path):
+        db_path, lucky, _steady = _database_with_earlier_rule_fitness(tmp_path)
+
+        reader = SystemPromptDatabase(
+            SystemPromptConfig(db_path=db_path), read_only=True
+        )
+        try:
+            assert reader.get(lucky.id).fitness == pytest.approx(0.9)
+        finally:
+            reader.close()
+
+        assert _stored_fitness(db_path, lucky.id) == pytest.approx(0.9)
+
+    def test_open_rewrites_no_fitness_that_follows_the_rule(self, tmp_path, caplog):
+        db_path = str(tmp_path / "prompts.sqlite")
+        db = SystemPromptDatabase(SystemPromptConfig(db_path=db_path))
+        prompt = create_system_prompt("Prompt")
+        untried = create_system_prompt("Untried")
+        db.add(prompt)
+        db.add(untried)
+        db.update_fitness(prompt.id, percentile=0.7)
+        db.update_fitness(prompt.id, percentile=0.0, correct=False)
+        db.close()
+
+        with caplog.at_level("INFO", logger="shinka.database.prompt_dbase"):
+            db = SystemPromptDatabase(SystemPromptConfig(db_path=db_path))
+        try:
+            assert "Rewrote the stored fitness" not in caplog.text
+            assert db.get(prompt.id).fitness == pytest.approx(0.35)
+            assert db.get(untried.id).fitness == 0.0
+        finally:
+            db.close()
+
     def test_get_best_prompt(self, memory_db):
         """Test getting the best prompt."""
         # Add prompts with different fitness
@@ -410,6 +601,46 @@ class TestSystemPromptDatabase:
         best = memory_db.get_best_prompt()
         assert best is not None
         assert best.id == prompt2.id
+
+    def test_best_prompt_gives_way_once_its_failed_trials_pull_it_down(self, memory_db):
+        steady = create_system_prompt("Steady")
+        fading = create_system_prompt("Fading")
+        memory_db.add(steady)
+        memory_db.add(fading)
+        for _ in range(3):
+            memory_db.update_fitness(steady.id, percentile=0.6)
+        for _ in range(3):
+            memory_db.update_fitness(fading.id, percentile=0.9)
+        assert memory_db.get_best_prompt().id == fading.id
+
+        # Only the fading prompt is written from here on.
+        for _ in range(3):
+            memory_db.update_fitness(fading.id, percentile=0.0, correct=False)
+
+        assert memory_db.get(fading.id).fitness == pytest.approx(0.45)
+        assert memory_db.get_best_prompt().id == steady.id
+
+    def test_best_prompt_follows_a_percentile_recomputation(self, memory_db):
+        early = create_system_prompt("Early")
+        late = create_system_prompt("Late")
+        memory_db.add(early)
+        memory_db.add(late)
+        for index in range(3):
+            memory_db.update_fitness(
+                early.id, percentile=0.9, program_id=f"early-{index}", program_score=1.0
+            )
+            memory_db.update_fitness(
+                late.id, percentile=0.6, program_id=f"late-{index}", program_score=2.0
+            )
+        assert memory_db.get_best_prompt().id == early.id
+
+        # Against the whole population the early programs beat nothing.
+        scores = {f"early-{index}": 1.0 for index in range(3)}
+        scores.update({f"late-{index}": 2.0 for index in range(3)})
+        memory_db.recompute_all_percentiles(list(scores.values()), scores)
+
+        assert memory_db.get(early.id).fitness == 0.0
+        assert memory_db.get_best_prompt().id == late.id
 
     def test_prompt_lineage(self, memory_db):
         """Test getting prompt lineage."""
@@ -619,6 +850,9 @@ class TestPromptEvolutionPrompts:
         assert "Inspiration 2" in formatted
         assert "Inspiration 3" not in formatted
         assert "Performance: fitness=" in formatted
+        # program_count holds trials, failed requests included, not programs
+        assert "trials=5" in formatted
+        assert "programs=" not in formatted
 
 
 class TestEvolutionConfigPromptSettings:
