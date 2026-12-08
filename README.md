@@ -328,6 +328,7 @@ Class defaults below come from `shinka/database/dbase.py` (`DatabaseConfig`). Hy
 | `time` | `None` | `Optional[str]` | Time limit per evaluation in the numeric `sbatch --time` formats (`"90"` is 90 minutes, `"01:30:00"`, `"1-12"`). If None, a hang limit is learned from the longest successful evaluation |
 | `conda_env` | `None` | `Optional[str]` | Conda environment to run jobs in |
 | `activate_script` | `None` | `Optional[str]` | Sourceable env script path, e.g. `.venv/bin/activate` |
+| `eval_env_passthrough` | `[]` | `List[str]` | Withheld credential variables the evaluation process keeps, e.g. `["OPENAI_API_KEY"]` or `["WANDB_API_KEY"]`. Local evaluations start without provider credentials and other variables named `*_API_KEY`; see `docs/configuration.md` |
 
 **SlurmDockerJobConfig** (for SLURM with Docker):
 | Key | Default Value | Type | Explanation |

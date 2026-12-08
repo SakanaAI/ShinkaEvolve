@@ -1,7 +1,7 @@
 """Configuration of the jobs that evaluate candidate programs."""
 
 from dataclasses import dataclass, asdict, field
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Mapping
 
 from shinka.utils import parse_time_to_seconds
 
@@ -18,6 +18,39 @@ def _validate_activation_config(
 ) -> None:
     if _has_value(conda_env) and _has_value(activate_script):
         raise ValueError("conda_env and activate_script are mutually exclusive")
+
+
+def _env_var_names(names: Any) -> List[str]:
+    """A list of environment variable names, from any sequence of them.
+
+    None means no names, as for the other optional lists of a job config.
+    """
+    if names is None:
+        return []
+    if isinstance(names, (str, bytes)):
+        raise ValueError(
+            "eval_env_passthrough must be a list of variable names, "
+            f"not the string {names!r}"
+        )
+    if isinstance(names, Mapping):
+        # Iterating it would take its keys and drop the values without a word.
+        raise ValueError(
+            "eval_env_passthrough must be a list of variable names, "
+            f"not a mapping with the keys {sorted(map(str, names))}"
+        )
+    try:
+        names = list(names)
+    except TypeError:
+        raise ValueError(
+            "eval_env_passthrough must be a list of variable names, "
+            f"not {type(names).__name__}"
+        ) from None
+    for name in names:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                f"eval_env_passthrough holds {name!r}, which is not a variable name"
+            )
+    return [name.strip() for name in names]
 
 
 def _validate_slurm_time(time_limit: str) -> None:
@@ -51,11 +84,15 @@ class LocalJobConfig(JobConfig):
     conda_env: Optional[str] = None
     activate_script: Optional[str] = None
     python_executable: Optional[str] = None
+    # Withheld credential variables the evaluation process keeps. It starts
+    # without the others (see shinka.launch.eval_env).
+    eval_env_passthrough: List[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         _validate_activation_config(self.conda_env, self.activate_script)
         if self.time:
             parse_time_to_seconds(self.time)
+        self.eval_env_passthrough = _env_var_names(self.eval_env_passthrough)
 
 
 @dataclass
