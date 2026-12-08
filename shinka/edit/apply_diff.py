@@ -77,6 +77,11 @@ def _mutable_ranges(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def has_editable_region(text: str) -> bool:
+    """Whether the program has an EVOLVE-BLOCK region a patch could change."""
+    return bool(_mutable_ranges(text))
+
+
 def _inside(span: tuple[int, int], ranges: list[tuple[int, int]]) -> bool:
     """True if span is fully contained in one of the ranges."""
     return any(span[0] >= a and span[1] <= b for a, b in ranges)

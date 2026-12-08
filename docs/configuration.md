@@ -86,10 +86,12 @@ Concurrency is configured on `ShinkaEvolveRunner`, not on `EvolutionConfig`.
 | `prompt_percentile_recompute_interval` | `int` | `20` | Generations between prompt percentile recomputations. |
 
 Each evaluated program counts as a trial when the prompt sampler computes its
-exploration bonus. So does a patch request whose answer gives no program: no
-code could be extracted from it, or its patch did not apply. A request that
-fails for another reason (no reply or an empty one, an unreachable endpoint,
-the output token limit, a novelty rejection) is not a trial. A prompt that
+exploration bonus. So does a patch request with an answer the patch step turned
+down, whatever the reason: no code could be extracted from it, its patch did
+not apply, or it applied nothing. A request that fails for a reason outside the
+answer is not a trial: no reply or an empty one, an unreachable endpoint, the
+output token limit, a novelty rejection, patch files that could not be written,
+or a parent program without an `EVOLVE-BLOCK` region to edit. A prompt that
 repeatedly generates incorrect programs or unusable answers uses up its initial
 exploration allowance.
 

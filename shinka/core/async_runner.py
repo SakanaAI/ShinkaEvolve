@@ -70,7 +70,7 @@ from shinka.edit.async_apply import (
     get_code_embedding_async,
     write_file_async,
 )
-from shinka.edit import summarize_diff
+from shinka.edit import has_editable_region, summarize_diff
 from shinka.core.sampler import PromptSampler
 from shinka.core.summarizer import MetaSummarizer
 from shinka.core.async_summarizer import AsyncMetaSummarizer
@@ -131,10 +131,6 @@ _UCB_COST_KWARGS = (
     "cost_power",
     "cost_ref_percentile",
 )
-
-# Failure classes of an answered patch request that count as a failed trial of
-# the system prompt it used: the model's answer gave no program.
-_PROMPT_TRIAL_FAILURE_CLASSES = frozenset({"llm_output_invalid", "patch_apply_failed"})
 
 # The outcomes of the proposal task this coroutine runs in, if it runs in one.
 _task_outcomes: ContextVar[Optional[ProposalOutcomes]] = ContextVar(
@@ -2005,15 +2001,14 @@ class ShinkaEvolveRunner:
         except Exception as e:
             logger.error(f"Failed to update prompt fitness: {e}")
 
-    async def _record_failed_prompt_trial(
-        self, meta_patch_data: Dict[str, Any], failure_reason: str
-    ) -> None:
+    async def _record_failed_prompt_trial(self, meta_patch_data: Dict[str, Any]) -> None:
         """Count a patch request that gave no program as a failed trial of its prompt.
 
-        Only an answer that could not be used counts (see
-        _PROMPT_TRIAL_FAILURE_CLASSES). A request nothing answered (an outage,
-        a rate limit, an unreachable endpoint) or any other error says nothing
-        about the prompt and leaves it alone.
+        Only a request with an answer the patch step turned down counts (see
+        "answer_rejected" in _run_patch_async). A request nothing answered (an
+        outage, a rate limit, an unreachable endpoint) or one that failed for
+        a reason outside the answer says nothing about the prompt and leaves
+        it alone.
 
         The prompt side-effect lock is not taken: it is held across the LLM
         call of a prompt evolution, and this update does not await between
@@ -2022,14 +2017,7 @@ class ShinkaEvolveRunner:
         prompt_id = meta_patch_data.get("system_prompt_id")
         if not prompt_id or not self.evo_config.evolve_prompts:
             return
-        if not meta_patch_data.get("model_answered"):
-            return
-        failure_class = self._classify_failed_proposal(
-            failure_stage="proposal",
-            failure_reason=failure_reason,
-            meta_patch_data=meta_patch_data,
-        )
-        if failure_class not in _PROMPT_TRIAL_FAILURE_CLASSES:
+        if not meta_patch_data.get("answer_rejected"):
             return
         await self._update_prompt_fitness(
             prompt_id,
@@ -3496,9 +3484,7 @@ class ShinkaEvolveRunner:
                                 or meta_patch_data.get("error_attempt")
                                 or "Patch generation failed before evaluation"
                             )
-                            await self._record_failed_prompt_trial(
-                                meta_patch_data, last_failure_reason
-                            )
+                            await self._record_failed_prompt_trial(meta_patch_data)
                             if endpoint_failed:
                                 # Another model of the pool may still be reachable.
                                 failed_models.add(meta_patch_data.get("model_name"))
@@ -4576,7 +4562,10 @@ class ShinkaEvolveRunner:
                 model_name = llm_kwargs.get("model_name", "unknown")
                 self.llm_selection.update_submitted(model_name)
 
-            model_answered = False
+            # A parent without an editable region fails every patch, whatever
+            # the answer says.
+            parent_is_editable = has_editable_region(parent_program.code)
+            answer_rejected = False
             for patch_attempt in range(self.evo_config.max_patch_attempts):
                 # Query LLM for patch
                 response = await self.llm.query(
@@ -4621,7 +4610,6 @@ class ShinkaEvolveRunner:
                         break
 
                 # Extract patch name and description from LLM response
-                model_answered = True
                 patch_name = extract_between(
                     response.content, "<NAME>", "</NAME>", False
                 )
@@ -4712,6 +4700,10 @@ class ShinkaEvolveRunner:
                 else:
                     # Failure, try again
                     error_str = error_msg or "No changes applied"
+                    # modified_code is None when no patch function gave a
+                    # verdict on the answer (see apply_patch_async).
+                    if modified_code is not None and parent_is_editable:
+                        answer_rejected = True
 
                     # Save failed attempt data
                     await self._save_patch_attempt_async(
@@ -4752,9 +4744,11 @@ class ShinkaEvolveRunner:
                 **llm_kwargs,
                 "llm_result": response.to_dict() if "response" in locals() and response else None,
                 "non_retryable": bool(output_limit_error),
-                # Whether any attempt came back with text: an unusable
-                # answer, as opposed to a request nothing answered.
-                "model_answered": model_answered,
+                # Whether a patch function turned an answer of this request
+                # down, and the parent had a region to edit: the answer is why
+                # there is no program. False for a request nothing answered
+                # and for a patch step that failed on its own.
+                "answer_rejected": answer_rejected,
             }
 
             # No usable patch: a failed proposal for the LLM selection. Its

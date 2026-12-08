@@ -9,6 +9,7 @@ import pytest
 import shinka.core.async_runner as async_runner_module
 from shinka.core import EvolutionConfig
 from shinka.core.async_runner import ShinkaEvolveRunner
+from shinka.core.config import FOLDER_PREFIX
 from shinka.database import DatabaseConfig, Program
 from shinka.database.prompt_dbase import (
     SystemPromptConfig,
@@ -25,6 +26,51 @@ PATCH_ERRORS = {
     "search-not-found": "SEARCH text not found in editable regions",
     "no-changes": None,  # the runner reports "No changes applied"
     "no-code": "Could not extract code from patch string",
+    "unlisted-message": "A message no classifier knows",
+}
+
+ONE_REGION = (
+    "import math\n\n"
+    "# EVOLVE-BLOCK-START\ndef f(x):\n    return x + 1\n# EVOLVE-BLOCK-END\n\n"
+    "def run():\n    return f(1)\n"
+)
+TWO_REGIONS = (
+    ONE_REGION + "\n# EVOLVE-BLOCK-START\ndef g(x):\n    return x\n# EVOLVE-BLOCK-END\n"
+)
+NO_REGION = "def f(x):\n    return x + 1\n"
+
+
+def _search_replace(search: str, replace: str) -> str:
+    return f"<<<<<<< SEARCH\n{search}\n=======\n{replace}\n>>>>>>> REPLACE"
+
+
+FULL_REWRITE_WITHOUT_MARKERS = "```python\ndef f(x):\n    return x + 5\n```"
+
+# Answers the real patch functions turn down: (patch type, parent, answer).
+REJECTED_ANSWERS = {
+    "diff-search-text-absent": (
+        "diff",
+        ONE_REGION,
+        _search_replace("    return x + 9", "    return x + 3"),
+    ),
+    "diff-no-blocks": ("diff", ONE_REGION, "I would make f faster."),
+    "diff-search-is-only-a-marker": (
+        "diff",
+        ONE_REGION,
+        _search_replace("# EVOLVE-BLOCK-START", "# EVOLVE-BLOCK-START\nimport os"),
+    ),
+    "full-no-code": ("full", ONE_REGION, "I would make f faster."),
+    "full-two-regions-no-markers": ("full", TWO_REGIONS, FULL_REWRITE_WITHOUT_MARKERS),
+}
+
+# The same kind of answer for a parent no patch can change.
+PARENT_WITHOUT_REGION = {
+    "diff": (
+        "diff",
+        NO_REGION,
+        _search_replace("    return x + 1", "    return x + 2"),
+    ),
+    "full": ("full", NO_REGION, FULL_REWRITE_WITHOUT_MARKERS),
 }
 
 
@@ -40,6 +86,12 @@ def _answer(content: Optional[str] = "<NAME>n</NAME> not a patch") -> QueryResul
         output_tokens=1,
         cost=0.0,
     )
+
+
+def _output_limit() -> QueryResult:
+    reply = _answer(content=None)
+    reply.incomplete_reason = "max_output_tokens"
+    return reply
 
 
 def _no_answer() -> None:
@@ -73,7 +125,12 @@ class _ScriptedLLM:
 
 
 class _Proposals:
-    """A runner reduced to proposal generation, with a scripted model."""
+    """A runner reduced to proposal generation, with a scripted model.
+
+    The patch step is a stand-in that turns every answer down with
+    patch_error, unless real_patch_type is given: then the real patch
+    functions judge the answers.
+    """
 
     def __init__(
         self,
@@ -82,6 +139,8 @@ class _Proposals:
         replies: List[Reply],
         *,
         patch_error: Optional[str] = PATCH_ERRORS["search-not-found"],
+        real_patch_type: Optional[str] = None,
+        parent_code: str = ONE_REGION,
         resamples: int = 1,
         patch_attempts: int = 1,
     ) -> None:
@@ -108,12 +167,13 @@ class _Proposals:
         runner.slot_available = asyncio.Event()
         runner.prompt_db = self.prompt_db
         runner.prompt_percentile_recompute_counter = 0
+        patch_type = real_patch_type or "diff"
         runner.prompt_sampler = SimpleNamespace(
             task_sys_msg="task",
-            sample=lambda **_kwargs: ("system", "patch request", "diff"),
+            sample=lambda **_kwargs: ("system", "patch request", patch_type),
         )
         runner._get_current_system_prompt = lambda: ("task", self.sampled_prompt_id)
-        parent = Program(id="parent", code="x = 1", generation=0, correct=True)
+        parent = Program(id="parent", code=parent_code, generation=0, correct=True)
 
         async def sample(**_kwargs: Any) -> Tuple[Any, ...]:
             return parent, [], [], False
@@ -125,14 +185,15 @@ class _Proposals:
             self.settled.append(kwargs)
 
         async def patch_does_not_apply(**_kwargs: Any) -> Tuple[Any, ...]:
-            return "x = 1", 0, None, patch_error, None, None
+            return parent_code, 0, None, patch_error, None, None
 
         runner.async_db = SimpleNamespace(sample_with_fix_mode_async=sample)
         runner._save_patch_attempt_async = save_attempt
         runner._record_terminal_failed_proposal = settle
-        monkeypatch.setattr(
-            async_runner_module, "apply_patch_async", patch_does_not_apply
-        )
+        if real_patch_type is None:
+            monkeypatch.setattr(
+                async_runner_module, "apply_patch_async", patch_does_not_apply
+            )
         self.runner = runner
 
     def propose(self) -> None:
@@ -160,7 +221,69 @@ def test_unusable_answer_is_a_failed_trial_of_its_prompt(
     assert stored.program_ids == []
     assert stored.program_scores == []
     assert len(proposals.settled) == 1
-    assert proposals.settled[0]["meta_patch_data"]["model_answered"] is True
+    assert proposals.settled[0]["meta_patch_data"]["answer_rejected"] is True
+
+
+@pytest.mark.parametrize("case", REJECTED_ANSWERS)
+def test_answer_the_patch_functions_turn_down_is_a_failed_trial(
+    monkeypatch, tmp_path, case
+):
+    """Whatever the message: the real patch functions decide, not its wording."""
+    patch_type, parent_code, answer = REJECTED_ANSWERS[case]
+    proposals = _Proposals(
+        monkeypatch,
+        tmp_path,
+        [lambda: _answer(answer)],
+        real_patch_type=patch_type,
+        parent_code=parent_code,
+        resamples=2,
+    )
+    proposals.propose()
+
+    stored = proposals.stored_prompt()
+    assert stored.program_count == 2
+    assert stored.correct_program_count == 0
+    assert proposals.settled[0]["meta_patch_data"]["answer_rejected"] is True
+
+
+@pytest.mark.parametrize("case", PARENT_WITHOUT_REGION)
+def test_parent_without_an_editable_region_leaves_the_prompt_alone(
+    monkeypatch, tmp_path, case
+):
+    """No answer could have changed such a parent, so none is blamed."""
+    patch_type, parent_code, answer = PARENT_WITHOUT_REGION[case]
+    proposals = _Proposals(
+        monkeypatch,
+        tmp_path,
+        [lambda: _answer(answer)],
+        real_patch_type=patch_type,
+        parent_code=parent_code,
+    )
+    proposals.propose()
+
+    assert len(proposals.settled) == 1
+    assert proposals.stored_prompt().program_count == 0
+    assert proposals.settled[0]["meta_patch_data"]["answer_rejected"] is False
+
+
+def test_patch_step_that_fails_on_its_own_leaves_the_prompt_alone(
+    monkeypatch, tmp_path
+):
+    """The patch files cannot be written: no verdict on the answer."""
+    patch_type, parent_code, answer = REJECTED_ANSWERS["diff-search-text-absent"]
+    (tmp_path / f"{FOLDER_PREFIX}_0").write_text("a file where the folder belongs")
+    proposals = _Proposals(
+        monkeypatch,
+        tmp_path,
+        [lambda: _answer(answer)],
+        real_patch_type=patch_type,
+        parent_code=parent_code,
+    )
+    proposals.propose()
+
+    assert len(proposals.settled) == 1
+    assert proposals.stored_prompt().program_count == 0
+    assert proposals.settled[0]["meta_patch_data"]["answer_rejected"] is False
 
 
 @pytest.mark.parametrize(
@@ -168,10 +291,11 @@ def test_unusable_answer_is_a_failed_trial_of_its_prompt(
     [
         _no_answer,
         lambda: _answer(content=None),
+        _output_limit,
         _raise(LLMEndpointError(401, "invalid_api_key")),
         _raise(ConnectionError("Connection reset by peer")),
     ],
-    ids=["no-reply", "empty-reply", "endpoint-error", "exception"],
+    ids=["no-reply", "empty-reply", "output-limit", "endpoint-error", "exception"],
 )
 def test_request_without_an_answer_leaves_the_prompt_alone(
     monkeypatch, tmp_path, reply
@@ -181,21 +305,6 @@ def test_request_without_an_answer_leaves_the_prompt_alone(
     proposals.propose()
 
     assert proposals.stored_prompt().program_count == 0
-
-
-def test_patch_error_outside_the_counted_classes_leaves_the_prompt_alone(
-    monkeypatch, tmp_path
-):
-    proposals = _Proposals(
-        monkeypatch,
-        tmp_path,
-        [_answer],
-        patch_error="Error applying full patch: disk full",
-    )
-    proposals.propose()
-
-    assert proposals.stored_prompt().program_count == 0
-    assert proposals.settled[0]["meta_patch_data"]["model_answered"] is True
 
 
 def test_every_failed_resample_is_one_trial(monkeypatch, tmp_path):
@@ -214,9 +323,14 @@ def test_retries_within_one_request_are_one_trial(monkeypatch, tmp_path):
     assert proposals.stored_prompt().program_count == 1
 
 
-def test_answer_followed_by_silence_is_still_a_failed_trial(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "later_reply", [_no_answer, _output_limit], ids=["silence", "output-limit"]
+)
+def test_rejected_answer_is_a_failed_trial_whatever_the_retry_brings(
+    monkeypatch, tmp_path, later_reply
+):
     proposals = _Proposals(
-        monkeypatch, tmp_path, [_answer, _no_answer], patch_attempts=2
+        monkeypatch, tmp_path, [_answer, later_reply], patch_attempts=2
     )
     proposals.propose()
 
@@ -269,11 +383,7 @@ def test_failing_prompt_loses_its_cold_start_bonus():
     runner.evo_config = EvolutionConfig(evolve_prompts=True)
     runner.prompt_db = db
     runner.prompt_percentile_recompute_counter = 0
-    failure = {
-        "system_prompt_id": failing.id,
-        "model_answered": True,
-        "last_error_msg": PATCH_ERRORS["search-not-found"],
-    }
+    failure = {"system_prompt_id": failing.id, "answer_rejected": True}
 
     async def draw() -> list:
         selections = []
@@ -281,9 +391,7 @@ def test_failing_prompt_loses_its_cold_start_bonus():
             selected = db.sample(epsilon=0.0)
             selections.append(selected.id)
             if selected.id == failing.id:
-                await runner._record_failed_prompt_trial(
-                    failure, failure["last_error_msg"]
-                )
+                await runner._record_failed_prompt_trial(failure)
             else:
                 db.update_fitness(working.id, percentile=0.7)
         return selections
