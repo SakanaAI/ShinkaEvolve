@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -11,6 +12,18 @@ def test_public_ci_excludes_secret_backed_tests() -> None:
     workflow = _read(".github/workflows/ci.yml")
 
     assert 'pytest -q -m "not requires_secrets and not models_dev_live"' in workflow
+
+
+def test_public_ci_tests_the_oldest_supported_python() -> None:
+    """`requires-python` promises a version that only a CI run keeps working."""
+    oldest = re.search(r'requires-python = ">=(\d+\.\d+)"', _read("pyproject.toml"))
+    assert oldest is not None
+    workflow = _read(".github/workflows/ci.yml")
+
+    versions = re.search(r"python-version: \[([^\]]*)\]", workflow)
+    assert versions is not None
+    assert f'"{oldest.group(1)}"' in versions.group(1)
+    assert "python-version: ${{ matrix.python-version }}" in workflow
 
 
 def test_public_ci_installs_stable_rustfmt() -> None:
