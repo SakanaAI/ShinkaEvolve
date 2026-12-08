@@ -17426,6 +17426,19 @@ console.error("[DEBUG] Error in processData:", error);
             if (maxLabel) maxLabel.textContent = maxFitness.toFixed(3);
         }
 
+        // Live fitness of a prompt on the 0-1 scale of the stored one: the beat
+        // percentages of its correct programs summed over all its trials, a
+        // failed trial counting 0. beatPercents is null when the prompt has
+        // programs and none of them is loaded; the result is then unknown (null),
+        // as it is for a prompt without a trial.
+        function livePromptFitness(trialCount, beatPercents) {
+            if (beatPercents === null) return null;
+            const trials = Math.max(trialCount || 0, beatPercents.length);
+            return trials > 0
+                ? beatPercents.reduce((a, b) => a + b, 0) / trials / 100
+                : null;
+        }
+
         function selectPromptNode(promptData) {
             window.selectedPromptId = promptData.id;
             
@@ -17466,8 +17479,11 @@ console.error("[DEBUG] Error in processData:", error);
             let programsTableHtml = '';
             let calculatedCorrectCount = 0;
             let calculatedImprovedCount = 0;
-            // Live fitness calculated from current population (not stale)
-            let liveFitness = null;
+            // Live fitness calculated from current population (not stale). A
+            // prompt without programs has nothing to load: its trials all failed.
+            let liveFitness = programIds.length === 0
+                ? livePromptFitness(promptData.program_count, [])
+                : null;
             
             if (programIds.length > 0 && window.rawDbData) {
                 // Find matching programs from the loaded data
@@ -17543,12 +17559,7 @@ console.error("[DEBUG] Error in processData:", error);
                         ? beatPercents.reduce((a, b) => a + b, 0) / beatPercents.length
                         : null;
                     
-                    // Store live fitness (as 0-1 scale like stored fitness): the beat
-                    // percentages summed over the prompt's trials, failed ones counting 0
-                    const promptTrials = Math.max(promptData.program_count || 0, beatPercents.length);
-                    liveFitness = promptTrials > 0
-                        ? beatPercents.reduce((a, b) => a + b, 0) / promptTrials / 100
-                        : null;
+                    liveFitness = livePromptFitness(promptData.program_count, beatPercents);
                     
                     // Store for sorting
                     window.promptGeneratedPrograms = enrichedPrograms;
