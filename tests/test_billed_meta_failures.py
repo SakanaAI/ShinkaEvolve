@@ -29,6 +29,7 @@ from shinka.llm.providers.errors import (
     LLMEndpointError,
     NonRetryableLLMError,
 )
+from cancellation_test_utils import observing_cancellation
 
 
 def _meta_summarizer_with_two_programs(monkeypatch, first_program_error):
@@ -150,14 +151,20 @@ def test_final_meta_persists_billed_sibling_on_batch_cancellation(
         summarizer = AsyncMetaSummarizer(
             sync, AsyncLLMClient(model_names="gpt-5-mini", verbose=False)
         )
+        raised = []
         task = asyncio.create_task(
-            summarizer.perform_final_summary_async(str(tmp_path), best, db.config)
+            observing_cancellation(
+                summarizer.perform_final_summary_async(str(tmp_path), best, db.config),
+                raised,
+            )
         )
         await asyncio.wait_for(started.wait(), 2)
         task.cancel()
-        with pytest.raises(BilledCancellationError) as cancelled:
+        with pytest.raises(asyncio.CancelledError):
             await task
-        assert cancelled.value.cost == pytest.approx(0.8)
+        (cancellation,) = raised
+        assert isinstance(cancellation, BilledCancellationError)
+        assert cancellation.cost == pytest.approx(0.8)
         assert db.get(best.id).metadata["meta_cost"] == pytest.approx(0.8)
 
     try:

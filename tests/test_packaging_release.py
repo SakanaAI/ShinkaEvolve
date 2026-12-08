@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 import tarfile
-import tomllib
 import zipfile
 
 import pytest
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # pytest brings tomli along on Python 3.10
+    import tomli as tomllib
 
 import shinka
 import shinka.configs

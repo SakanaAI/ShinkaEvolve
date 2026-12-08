@@ -8,6 +8,7 @@ import shinka.llm.llm as llm_module
 from shinka.llm.llm import AsyncLLMClient
 from shinka.llm.providers import QueryResult
 from shinka.llm.providers.errors import BilledCancellationError, EmptyResponseError
+from cancellation_test_utils import observing_cancellation
 
 
 def test_cancelled_batch_counts_success_and_billed_cancellation(monkeypatch):
@@ -25,12 +26,19 @@ def test_cancelled_batch_counts_success_and_billed_cancellation(monkeypatch):
 
         monkeypatch.setattr(llm_module, "query_async", provider)
         client = AsyncLLMClient("gpt-5-mini", verbose=False)
-        task = asyncio.create_task(client.batch_kwargs_query(2, ["success", "billed"], "sys"))
+        raised = []
+        task = asyncio.create_task(
+            observing_cancellation(
+                client.batch_kwargs_query(2, ["success", "billed"], "sys"), raised
+            )
+        )
         await asyncio.wait_for(second_started.wait(), 2)
         task.cancel()
-        with pytest.raises(BilledCancellationError) as caught:
+        with pytest.raises(asyncio.CancelledError):
             await task
-        assert caught.value.cost == pytest.approx(1.3)
+        (cancellation,) = raised
+        assert isinstance(cancellation, BilledCancellationError)
+        assert cancellation.cost == pytest.approx(1.3)
 
     asyncio.run(run())
 
@@ -71,17 +79,21 @@ def test_cancelled_query_carries_received_usage(monkeypatch, boundary, billed_re
         monkeypatch.setattr(llm_module, "query_async", provider)
         monkeypatch.setattr(llm_module.asyncio, "sleep", retry_delay)
         client = AsyncLLMClient(model_names="gpt-5-mini", verbose=False)
-        task = asyncio.create_task(client.query("msg", "sys"))
+        raised = []
+        task = asyncio.create_task(
+            observing_cancellation(client.query("msg", "sys"), raised)
+        )
         await asyncio.wait_for(reached_boundary.wait(), 2)
         task.cancel()
-        with pytest.raises(asyncio.CancelledError) as caught:
+        with pytest.raises(asyncio.CancelledError):
             await task
         assert task.cancelled()
-        assert isinstance(caught.value, BilledCancellationError)
-        assert caught.value.cost == pytest.approx(0.5 * billed_replies)
-        assert caught.value.cost_results["input_tokens"] == 1000 * billed_replies
-        assert caught.value.cost_results["output_tokens"] == 20 * billed_replies
-        assert caught.value.cost_results["num_total_queries"] == billed_replies
+        (cancellation,) = raised
+        assert isinstance(cancellation, BilledCancellationError)
+        assert cancellation.cost == pytest.approx(0.5 * billed_replies)
+        assert cancellation.cost_results["input_tokens"] == 1000 * billed_replies
+        assert cancellation.cost_results["output_tokens"] == 20 * billed_replies
+        assert cancellation.cost_results["num_total_queries"] == billed_replies
         assert len(calls) == billed_replies + (boundary == "next_request")
 
     asyncio.run(run())
@@ -96,13 +108,17 @@ def test_cancellation_without_received_usage_keeps_original_exception(monkeypatc
             await asyncio.Event().wait()
 
         monkeypatch.setattr(llm_module, "query_async", provider)
+        client = AsyncLLMClient(model_names="gpt-5-mini", verbose=False)
+        raised = []
         task = asyncio.create_task(
-            AsyncLLMClient(model_names="gpt-5-mini", verbose=False).query("msg", "sys")
+            observing_cancellation(client.query("msg", "sys"), raised)
         )
         await asyncio.wait_for(started.wait(), 2)
         task.cancel("stop requested")
-        with pytest.raises(asyncio.CancelledError, match="stop requested") as caught:
+        with pytest.raises(asyncio.CancelledError):
             await task
-        assert not isinstance(caught.value, BilledCancellationError)
+        (cancellation,) = raised
+        assert cancellation.args == ("stop requested",)
+        assert not isinstance(cancellation, BilledCancellationError)
 
     asyncio.run(run())
