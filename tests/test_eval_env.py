@@ -19,6 +19,7 @@ from shinka.launch import JobScheduler, LocalJobConfig
 from shinka.launch.eval_env import (
     evaluation_env,
     is_provider_credential,
+    unset_passthrough,
     withheld_variables,
 )
 
@@ -356,7 +357,11 @@ def test_withheld_variables_are_logged_once_and_not_per_evaluation(
 
     with caplog.at_level(logging.INFO, logger=scheduler_module.__name__):
         scheduler = JobScheduler(
-            "local", LocalJobConfig(eval_program_path=str(evaluator))
+            "local",
+            LocalJobConfig(
+                eval_program_path=str(evaluator),
+                eval_env_passthrough=["SHINKA_TEST_UNSET_API_KEY"],
+            ),
         )
         try:
             for generation in range(2):
@@ -367,4 +372,43 @@ def test_withheld_variables_are_logged_once_and_not_per_evaluation(
         finally:
             scheduler.shutdown()
 
-    assert len(_passthrough_messages(caplog)) == 1
+    levels = [record.levelno for record in _passthrough_messages(caplog)]
+    assert levels == [logging.INFO, logging.WARNING]
+
+
+def test_unset_passthrough_names_are_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher_env = {"OPENAI_API_KEY": "secret", "PATH": "/bin"}
+    passthrough = ["OPENAI_API_KEY", "OPENAI_APIKEY", "openai_api_key", "OPENAI_APIKEY"]
+
+    assert unset_passthrough(launcher_env, passthrough) == [
+        "OPENAI_APIKEY",
+        "openai_api_key",
+    ]
+    assert unset_passthrough(launcher_env, ["OPENAI_API_KEY", "PATH"]) == []
+
+    monkeypatch.setattr(eval_env_module, "_NAMES_IGNORE_CASE", True)
+    assert unset_passthrough(launcher_env, passthrough) == ["OPENAI_APIKEY"]
+
+
+def test_scheduler_setup_warns_about_passthrough_names_that_are_not_set(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _set_launcher_credentials(
+        monkeypatch, {"OPENAI_API_KEY": "sk-value-that-must-not-be-logged"}
+    )
+    monkeypatch.delenv("OPENAI_APIKEY", raising=False)
+
+    records = _scheduler_setup_log(caplog, ["OPENAI_APIKEY"])
+
+    warnings = [record for record in records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "OPENAI_APIKEY" in warnings[0].getMessage()
+    assert "must-not-be-logged" not in caplog.text
+
+
+def test_scheduler_setup_does_not_warn_about_passthrough_names_that_are_set(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _set_launcher_credentials(monkeypatch, {"OPENAI_API_KEY": "secret"})
+
+    assert _scheduler_setup_log(caplog, ["OPENAI_API_KEY"]) == []

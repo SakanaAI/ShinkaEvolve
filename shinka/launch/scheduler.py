@@ -12,7 +12,7 @@ from uuid import uuid4
 from .local import submit as submit_local, monitor as monitor_local
 from .local import monitor_evaluation as monitor_local_evaluation
 from .local import ProcessWithLogging
-from .eval_env import evaluation_env, withheld_variables
+from .eval_env import evaluation_env, unset_passthrough, withheld_variables
 from .fatal_signals import kill_evaluators_on_fatal_signals
 from .job_config import (
     JobConfig,
@@ -184,7 +184,10 @@ class JobScheduler:
         return evaluation_env(os.environ, self.config.eval_env_passthrough)
 
     def _log_withheld_variables(self) -> None:
-        """Say once, by name, which variables local evaluations start without."""
+        """Say once, by name, which variables local evaluations start without.
+
+        Also warns about passthrough names that pass nothing on.
+        """
         if not isinstance(self.config, LocalJobConfig):
             return
         withheld = withheld_variables(os.environ, self.config.eval_env_passthrough)
@@ -194,6 +197,14 @@ class JobScheduler:
                 "An evaluator that needs one gets it when the job config names "
                 "it in eval_env_passthrough.",
                 ", ".join(withheld),
+            )
+        unset = unset_passthrough(os.environ, self.config.eval_env_passthrough)
+        if unset:
+            logger.warning(
+                "eval_env_passthrough names variables that are not set in this "
+                "environment: %s. Evaluations start without them; check the "
+                "spelling, upper and lower case included.",
+                ", ".join(unset),
             )
 
     @property

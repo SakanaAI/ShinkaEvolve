@@ -61,6 +61,19 @@ def withheld_variables(
     )
 
 
+def unset_passthrough(
+    launcher_env: Mapping[str, str], passthrough: Collection[str]
+) -> List[str]:
+    """Passthrough names the launcher's environment does not hold.
+
+    Such a name passes nothing on: it is misspelled, differs in case where
+    names are case-sensitive, or the variable is simply not set.
+    """
+    present = {_comparable(name) for name in launcher_env}
+    unset = [name for name in passthrough if _comparable(name) not in present]
+    return list(dict.fromkeys(unset))
+
+
 def evaluation_env(
     launcher_env: Mapping[str, str], passthrough: Collection[str]
 ) -> Dict[str, str]:
