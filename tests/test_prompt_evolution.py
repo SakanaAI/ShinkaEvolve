@@ -8,6 +8,8 @@ Tests cover:
 4. Integration with Program tracking
 """
 
+import sqlite3
+
 import pytest
 import tempfile
 import warnings
@@ -140,6 +142,37 @@ class TestSystemPromptDataclass:
             prompt.update_fitness(percentile=0.0, correct=False)
         assert prompt.program_count == 3
         assert prompt.fitness == 0.0
+
+
+def _database_with_earlier_rule_fitness(tmp_path):
+    """A prompt database whose fitness column holds the mean over correct programs."""
+    db_path = str(tmp_path / "prompts.sqlite")
+    db = SystemPromptDatabase(SystemPromptConfig(db_path=db_path, archive_size=2))
+    lucky = create_system_prompt("Lucky")
+    steady = create_system_prompt("Steady")
+    db.add(lucky)
+    db.add(steady)
+    for _ in range(10):
+        db.update_fitness(steady.id, percentile=0.6)
+    for trial in range(40):
+        db.update_fitness(lucky.id, percentile=0.9, correct=trial < 4)
+    db.cursor.execute(
+        "UPDATE system_prompts SET fitness = total_percentile / correct_program_count"
+    )
+    db.conn.commit()
+    db.close()
+    return db_path, lucky, steady
+
+
+def _stored_fitness(db_path: str, prompt_id: str) -> float:
+    conn = sqlite3.connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT fitness FROM system_prompts WHERE id = ?", (prompt_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return row[0]
 
 
 class TestSystemPromptDatabase:
@@ -466,6 +499,58 @@ class TestSystemPromptDatabase:
         stored = memory_db.get(prompt.id)
         assert stored.total_percentile == pytest.approx(1.5)
         assert stored.fitness == pytest.approx(1.5 / 4)
+
+    def test_fitness_stored_under_the_earlier_rule_is_rewritten_on_open(self, tmp_path):
+        """A database written before failed trials counted, opened for writing."""
+        db_path, lucky, steady = _database_with_earlier_rule_fitness(tmp_path)
+        assert _stored_fitness(db_path, lucky.id) == pytest.approx(0.9)
+
+        db = SystemPromptDatabase(SystemPromptConfig(db_path=db_path, archive_size=2))
+        try:
+            assert db.get(lucky.id).fitness == pytest.approx(0.09)  # 3.6 / 40
+            assert db.get(steady.id).fitness == pytest.approx(0.6)
+
+            # The evolved prompt takes the place of the worse prompt, which is
+            # the lucky one on the current scale and was the steady one before.
+            child = create_system_prompt("Child", parent_id=steady.id, generation=1)
+            db.add(child)
+            assert {p.id for p in db.get_archive()} == {steady.id, child.id}
+        finally:
+            db.close()
+        assert _stored_fitness(db_path, lucky.id) == pytest.approx(0.09)
+
+    def test_read_only_open_leaves_earlier_rule_fitness_untouched(self, tmp_path):
+        db_path, lucky, _steady = _database_with_earlier_rule_fitness(tmp_path)
+
+        reader = SystemPromptDatabase(
+            SystemPromptConfig(db_path=db_path), read_only=True
+        )
+        try:
+            assert reader.get(lucky.id).fitness == pytest.approx(0.9)
+        finally:
+            reader.close()
+
+        assert _stored_fitness(db_path, lucky.id) == pytest.approx(0.9)
+
+    def test_open_rewrites_no_fitness_that_follows_the_rule(self, tmp_path, caplog):
+        db_path = str(tmp_path / "prompts.sqlite")
+        db = SystemPromptDatabase(SystemPromptConfig(db_path=db_path))
+        prompt = create_system_prompt("Prompt")
+        untried = create_system_prompt("Untried")
+        db.add(prompt)
+        db.add(untried)
+        db.update_fitness(prompt.id, percentile=0.7)
+        db.update_fitness(prompt.id, percentile=0.0, correct=False)
+        db.close()
+
+        with caplog.at_level("INFO", logger="shinka.database.prompt_dbase"):
+            db = SystemPromptDatabase(SystemPromptConfig(db_path=db_path))
+        try:
+            assert "Rewrote the stored fitness" not in caplog.text
+            assert db.get(prompt.id).fitness == pytest.approx(0.35)
+            assert db.get(untried.id).fitness == 0.0
+        finally:
+            db.close()
 
     def test_get_best_prompt(self, memory_db):
         """Test getting the best prompt."""

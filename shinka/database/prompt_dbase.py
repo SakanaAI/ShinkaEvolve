@@ -283,6 +283,7 @@ class SystemPromptDatabase:
         self.cursor = self.conn.cursor()
         if not self.read_only:
             self._create_tables()
+            self._bring_stored_fitness_to_trial_rule()
         self._load_metadata_from_db()
 
         count = self._count_prompts_in_db()
@@ -428,6 +429,42 @@ class SystemPromptDatabase:
 
         self.conn.commit()
         logger.debug("SystemPrompt database tables and indices created.")
+
+    @prompt_db_retry()
+    def _bring_stored_fitness_to_trial_rule(self) -> None:
+        """Rewrite fitness values that were stored under the earlier rule.
+
+        Fitness used to be the mean percentile over correct programs only. A
+        row written that way would be compared with rows under the current
+        rule (sampling, archive eviction) until its next update, so every row
+        is brought to fitness_per_trial before the database is used. The
+        trial count is the one recompute_all_percentiles uses for a row whose
+        program_count is damaged.
+
+        A row without a percentile sum is left as it is: its fitness is 0
+        already, or it predates percentile fitness and has nothing to
+        recompute from.
+        """
+        if not self.cursor or not self.conn:
+            raise ConnectionError("Prompt DB not connected.")
+        trials = "MAX(program_count, correct_program_count)"
+        self.cursor.execute(
+            f"""
+            UPDATE system_prompts
+            SET fitness = total_percentile / {trials}
+            WHERE total_percentile > 0
+              AND {trials} > 0
+              AND ABS(fitness - total_percentile / {trials}) > 1e-9
+            """
+        )
+        rewritten = self.cursor.rowcount
+        self.conn.commit()
+        if rewritten > 0:
+            logger.info(
+                "Rewrote the stored fitness of %s prompt(s) as the mean "
+                "percentile over all trials.",
+                rewritten,
+            )
 
     @prompt_db_retry()
     def _load_metadata_from_db(self):

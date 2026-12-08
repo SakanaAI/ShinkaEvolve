@@ -101,6 +101,9 @@ program and many failures therefore ranks below a prompt that is steadily good.
 
 Resuming prompt evolution reuses stored prompts, including when only the
 initial generation-zero prompt exists. Existing IDs and fitness data are retained.
+A fitness stored by a version that averaged over correct programs only is
+rewritten as the mean over all trials when the run opens the prompt database;
+the web UI and other read-only readers do not change it.
 
 Billed OpenAI replies count toward `max_api_costs` even when they contain no
 usable text. A reply exhausted by `max_output_tokens` stops proposal retries;
