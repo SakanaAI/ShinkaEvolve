@@ -2,6 +2,8 @@
 
 from contextlib import closing
 
+import pandas as pd
+
 from shinka.database import DatabaseConfig, Program, ProgramDatabase
 from shinka.edit.apply_diff import write_git_diff
 from shinka.utils import get_path_to_best_node, load_programs_to_df, store_best_path
@@ -70,3 +72,65 @@ def test_best_path_is_read_from_a_legacy_database_file(tmp_path):
 
     assert df is not None
     assert list(df["id"]) == ["g0", "g1"]
+
+
+def _write_incorrect_run(db_path) -> None:
+    config = DatabaseConfig(db_path=str(db_path), num_islands=1)
+    with closing(ProgramDatabase(config, embedding_model="")) as db:
+        db.add(
+            Program(
+                id="g0",
+                code="value = 0\n",
+                generation=0,
+                correct=False,
+                combined_score=0.0,
+                metadata={"patch_name": "seed"},
+            )
+        )
+
+
+def test_best_path_is_empty_when_no_program_is_correct(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    _write_incorrect_run(run_dir / "programs.sqlite")
+
+    df = load_programs_to_df(str(run_dir), verbose=False)
+
+    assert df is not None
+    assert not df["correct"].any()
+    assert get_path_to_best_node(df).empty
+    # Nothing to write, so the animation's artifact directory stays absent.
+    store_best_path(df, str(run_dir))
+    assert not (run_dir / "best_path").exists()
+
+
+def test_best_path_skips_correct_programs_without_a_score():
+    df = pd.DataFrame(
+        {
+            "id": ["seed", "scored", "unscored"],
+            "parent_id": [None, "seed", "seed"],
+            "generation": [0, 1, 1],
+            "correct": [True, True, True],
+            "combined_score": [0.25, 0.5, float("nan")],
+            "code": ["value = 0\n", "value = 1\n", "value = 2\n"],
+        }
+    )
+
+    path = get_path_to_best_node(df)
+
+    assert path["id"].tolist() == ["seed", "scored"]
+
+
+def test_best_path_is_empty_when_no_correct_program_has_a_score():
+    df = pd.DataFrame(
+        {
+            "id": ["seed", "child"],
+            "parent_id": [None, "seed"],
+            "generation": [0, 1],
+            "correct": [True, True],
+            "combined_score": [float("nan"), float("nan")],
+            "code": ["value = 0\n", "value = 1\n"],
+        }
+    )
+
+    assert get_path_to_best_node(df).empty

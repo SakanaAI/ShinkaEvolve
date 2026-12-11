@@ -1,8 +1,11 @@
 import pandas as pd
 import json
+import logging
 import sqlite3
 from pathlib import Path
 from typing import Optional, Tuple, Union
+
+logger = logging.getLogger(__name__)
 
 
 def load_programs_to_df(
@@ -325,11 +328,19 @@ def get_path_to_best_node(
     # Create a dictionary mapping id to row for quick lookups
     id_to_row = {row["id"]: row for _, row in df.iterrows()}
 
-    # Only correct rows
+    # Only correct rows, and only those with a score to compare: a correct
+    # program whose evaluation recorded no score has no rank.
     correct_df = df[df["correct"]]
+    scored_df = correct_df[correct_df[score_column].notna()]
+    if scored_df.empty:
+        logger.warning(
+            "No correct program has a %s value; there is no best node to trace.",
+            score_column,
+        )
+        return pd.DataFrame()
 
     # Find the node with the maximum score
-    best_node_row = correct_df.loc[correct_df[score_column].idxmax()]
+    best_node_row = scored_df.loc[scored_df[score_column].idxmax()]
 
     # Start building the path with the best node
     path = [best_node_row.to_dict()]
@@ -347,6 +358,9 @@ def get_path_to_best_node(
 
 def store_best_path(df: pd.DataFrame, results_dir: str):
     best_path = get_path_to_best_node(df)
+    if best_path.empty:
+        logger.warning("No best path to store for the run in %s", results_dir)
+        return
     path_dir = Path(f"{results_dir}/best_path")
     path_dir.mkdir(exist_ok=True)
     patch_dir = Path(f"{path_dir}/patches")
