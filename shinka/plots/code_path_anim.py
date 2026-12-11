@@ -27,6 +27,11 @@ results_dir = args.results_dir
 df = load_programs_to_df(results_dir)
 print(df.head())
 best_path = get_path_to_best_node(df)
+if best_path.empty:
+    raise SystemExit(
+        f"No correct program with a combined score in {results_dir}; "
+        "there is no evolution path to animate."
+    )
 store_best_path(best_path, results_dir)
 best_path_dir = os.path.join(results_dir, "best_path")
 
