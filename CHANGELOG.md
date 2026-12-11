@@ -106,6 +106,12 @@ All notable changes to `shinka-evolve` are documented in this file.
 
 ### Fixed
 
+- Stop tracing a best path when no correct program has a score in PR #260.
+  `get_path_to_best_node` now returns an empty `DataFrame` with a warning
+  instead of raising `ValueError` or `KeyError: nan`, `store_best_path` skips
+  creating an empty `best_path/` directory, and `shinka.plots.code_path_anim`
+  exits with a message when there is no evolution path to animate. Thanks to
+  @Sivadheeraj5356 for the fix and regression tests.
 - Count failed trials in system prompt fitness in PR #253. A prompt's fitness
   is the sum of its correct programs' percentiles divided by all its trials,
   where it was the mean over correct programs only, so one early good program
