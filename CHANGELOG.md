@@ -106,6 +106,14 @@ All notable changes to `shinka-evolve` are documented in this file.
 
 ### Fixed
 
+- Make `SystemPromptDatabase` fitness updates atomic and idempotent per
+  `program_id` in PR #265. `update_fitness`, `add`,
+  `recompute_all_percentiles`, and stored-fitness migration now run inside a
+  single SQLite write transaction with rollback-safe metadata caching so
+  retries do not double-count trials; replaying an already-attributed
+  `program_id` is a no-op; and `recompute_all_percentiles` deduplicates and
+  heals legacy duplicate `program_ids`. Thanks to @yjhannis for the bug report
+  and reproduction.
 - Stop tracing a best path when no correct program has a score in PR #260.
   `get_path_to_best_node` now returns an empty `DataFrame` with a warning
   instead of raising `ValueError` or `KeyError: nan`, `store_best_path` skips
