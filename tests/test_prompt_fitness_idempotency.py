@@ -247,3 +247,156 @@ class TestIdempotentProgramAttribution:
         finally:
             db.close()
 
+
+class TestRecomputeDeduplicatesProgramIds:
+    """recompute_all_percentiles counts each attributed program_id once and heals legacy duplicates."""
+
+    def test_recompute_heals_legacy_duplicate_program_ids_and_restores_best(
+        self, tmp_path: Path
+    ) -> None:
+        cfg = SystemPromptConfig(
+            db_path=str(tmp_path / "legacy_dup.sqlite"),
+            min_programs_for_fitness=2,
+        )
+        db = SystemPromptDatabase(cfg)
+        try:
+            # Simulate a legacy DB that already persisted a duplicated program_id.
+            db.add(
+                SystemPrompt(
+                    id="prompt_dup",
+                    prompt_text="p1",
+                    program_count=3,
+                    correct_program_count=2,
+                    total_percentile=1.8,
+                    fitness=0.6,
+                    program_scores=[9.0, 9.0],
+                    program_ids=["prog-high", "prog-fail", "prog-high"],
+                )
+            )
+            db.add(
+                SystemPrompt(
+                    id="prompt_clean",
+                    prompt_text="p2",
+                    program_count=2,
+                    correct_program_count=2,
+                    total_percentile=1.1,
+                    fitness=0.55,
+                    program_scores=[5.5, 5.5],
+                    program_ids=["prog-m1", "prog-m2"],
+                )
+            )
+            best_before = db.get_best_prompt()
+            assert best_before is not None
+            assert best_before.id == "prompt_dup"
+
+            db.recompute_all_percentiles(
+                [9.0, 5.5, 5.5],
+                {"prog-high": 9.0, "prog-m1": 5.5, "prog-m2": 5.5},
+            )
+
+            dup = db.get("prompt_dup")
+            assert dup is not None
+            assert dup.program_ids == ["prog-high", "prog-fail"]
+            assert dup.program_count == 2
+            assert dup.correct_program_count == 1
+            assert dup.program_scores == [9.0]
+            assert dup.total_percentile == pytest.approx(1.0)
+            assert dup.fitness == pytest.approx(0.5)
+
+            best_after = db.get_best_prompt()
+            assert best_after is not None
+            assert best_after.id == "prompt_clean"
+        finally:
+            db.close()
+
+    def test_recompute_preserves_anonymous_trials_when_healing_duplicates(self) -> None:
+        db = SystemPromptDatabase(SystemPromptConfig(db_path=None))
+        try:
+            # 1 anonymous failed patch trial + 2 unique programs + 1 duplicate copy
+            db.add(
+                SystemPrompt(
+                    id="prompt_mixed",
+                    prompt_text="mixed",
+                    program_count=4,
+                    correct_program_count=2,
+                    total_percentile=2.0,
+                    fitness=0.5,
+                    program_scores=[9.0, 9.0],
+                    program_ids=["prog-high", "prog-fail", "prog-high"],
+                )
+            )
+            db.add(
+                SystemPrompt(
+                    id="prompt_failed_only",
+                    prompt_text="failed only",
+                    program_count=3,
+                    correct_program_count=0,
+                    total_percentile=0.0,
+                    fitness=0.0,
+                    program_scores=[],
+                    program_ids=["prog-f1", "prog-f1"],
+                )
+            )
+
+            db.recompute_all_percentiles(
+                [9.0, 5.0],
+                {"prog-high": 9.0, "prog-other": 5.0},
+            )
+
+            mixed = db.get("prompt_mixed")
+            assert mixed is not None
+            assert mixed.program_ids == ["prog-high", "prog-fail"]
+            assert mixed.program_count == 3  # 2 unique programs + 1 anonymous trial
+            assert mixed.correct_program_count == 1
+            assert mixed.program_scores == [9.0]
+            assert mixed.fitness == pytest.approx(1.0 / 3)
+
+            failed_only = db.get("prompt_failed_only")
+            assert failed_only is not None
+            assert failed_only.program_ids == ["prog-f1"]
+            assert failed_only.program_count == 2  # 1 unique program + 1 anonymous trial
+            assert failed_only.correct_program_count == 0
+            assert failed_only.fitness == 0.0
+        finally:
+            db.close()
+
+    def test_recompute_retries_atomically_on_best_prompt_lock(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr("shinka.database.prompt_dbase.time.sleep", lambda _: None)
+        db_path = tmp_path / "recompute_retry.sqlite"
+        db = SystemPromptDatabase(
+            SystemPromptConfig(db_path=str(db_path), min_programs_for_fitness=1)
+        )
+        try:
+            db.add(SystemPrompt(id="p1", prompt_text="p1"))
+            db.add(SystemPrompt(id="p2", prompt_text="p2"))
+            db.update_fitness("p1", 0.9, "prog-1", True, program_score=1.0)
+            db.update_fitness("p2", 0.1, "prog-2", True, program_score=10.0)
+            assert db.best_prompt_id == "p1"
+
+            orig_best = db._update_best_prompt
+            calls = 0
+
+            def fail_once() -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise sqlite3.OperationalError("database is locked")
+                orig_best()
+
+            db._update_best_prompt = fail_once  # type: ignore[method-assign]
+            db.recompute_all_percentiles(
+                [1.0, 10.0], {"prog-1": 1.0, "prog-2": 10.0}
+            )
+
+            assert calls == 2
+            assert db.best_prompt_id == "p2"
+            assert _stored_metadata(db_path, "best_prompt_id") == "p2"
+            p2 = db.get("p2")
+            assert p2 is not None
+            assert p2.fitness == pytest.approx(1.0)
+        finally:
+            db.close()
+
+

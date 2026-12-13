@@ -1293,12 +1293,18 @@ class SystemPromptDatabase:
 
             # Recompute percentiles for each prompt
             for prompt in prompts:
+                unique_program_ids = list(dict.fromkeys(prompt.program_ids))
+                duplicate_ids_removed = len(prompt.program_ids) - len(
+                    unique_program_ids
+                )
+
                 # Get scores for this prompt's programs
                 if program_id_to_score is not None:
-                    # Use current scores from main database (matches webUI)
+                    # Use current scores from main database (matches webUI),
+                    # counting each attributed program_id at most once.
                     scores_for_prompt = [
                         program_id_to_score[pid]
-                        for pid in prompt.program_ids
+                        for pid in unique_program_ids
                         if pid in program_id_to_score
                     ]
                 else:
@@ -1306,6 +1312,32 @@ class SystemPromptDatabase:
                     scores_for_prompt = prompt.program_scores
 
                 if not scores_for_prompt:
+                    if program_id_to_score is not None and duplicate_ids_removed > 0:
+                        non_program_trials = max(
+                            0, prompt.program_count - len(prompt.program_ids)
+                        )
+                        repaired_program_count = (
+                            len(unique_program_ids) + non_program_trials
+                        )
+                        trials = max(
+                            repaired_program_count, prompt.correct_program_count
+                        )
+                        repaired_fitness = fitness_per_trial(
+                            prompt.total_percentile, trials
+                        )
+                        self.cursor.execute(
+                            """
+                            UPDATE system_prompts
+                            SET program_count = ?, fitness = ?, program_ids = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                repaired_program_count,
+                                repaired_fitness,
+                                json.dumps(unique_program_ids),
+                                prompt.id,
+                            ),
+                        )
                     continue
 
                 # Compute percentile for each score
@@ -1321,20 +1353,70 @@ class SystemPromptDatabase:
                         percentile = beats / num_other_programs
                         percentiles.append(percentile)
 
-                # Update prompt. max() keeps a row whose trial count is damaged
-                # from being divided by fewer trials than it has scores.
                 new_total_percentile = sum(percentiles)
-                trials = max(prompt.program_count, len(percentiles))
-                new_fitness = fitness_per_trial(new_total_percentile, trials)
 
-                self.cursor.execute(
-                    """
-                    UPDATE system_prompts
-                    SET total_percentile = ?, fitness = ?
-                    WHERE id = ?
-                    """,
-                    (new_total_percentile, new_fitness, prompt.id),
-                )
+                if program_id_to_score is not None and duplicate_ids_removed > 0:
+                    # Heal legacy rows that accumulated duplicate program_ids:
+                    # preserve anonymous trials (program_id=None) while dropping
+                    # duplicate attributions from counts and stored scores.
+                    non_program_trials = max(
+                        0, prompt.program_count - len(prompt.program_ids)
+                    )
+                    repaired_program_count = (
+                        len(unique_program_ids) + non_program_trials
+                    )
+                    raw_correct_matches = sum(
+                        1 for pid in prompt.program_ids if pid in program_id_to_score
+                    )
+                    duplicate_correct_removed = raw_correct_matches - len(
+                        scores_for_prompt
+                    )
+                    repaired_correct_count = max(
+                        len(scores_for_prompt),
+                        prompt.correct_program_count - duplicate_correct_removed,
+                    )
+                    repaired_program_scores = (
+                        scores_for_prompt
+                        if len(prompt.program_scores) == raw_correct_matches
+                        else prompt.program_scores
+                    )
+                    trials = max(repaired_program_count, len(percentiles))
+                    new_fitness = fitness_per_trial(new_total_percentile, trials)
+                    self.cursor.execute(
+                        """
+                        UPDATE system_prompts
+                        SET program_count = ?,
+                            correct_program_count = ?,
+                            total_percentile = ?,
+                            fitness = ?,
+                            program_scores = ?,
+                            program_ids = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            repaired_program_count,
+                            repaired_correct_count,
+                            new_total_percentile,
+                            new_fitness,
+                            json.dumps(repaired_program_scores),
+                            json.dumps(unique_program_ids),
+                            prompt.id,
+                        ),
+                    )
+                else:
+                    # Update prompt. max() keeps a row whose trial count is damaged
+                    # from being divided by fewer trials than it has scores.
+                    trials = max(prompt.program_count, len(percentiles))
+                    new_fitness = fitness_per_trial(new_total_percentile, trials)
+
+                    self.cursor.execute(
+                        """
+                        UPDATE system_prompts
+                        SET total_percentile = ?, fitness = ?
+                        WHERE id = ?
+                        """,
+                        (new_total_percentile, new_fitness, prompt.id),
+                    )
 
             self._update_best_prompt()
         logger.info("Percentile recomputation complete")
