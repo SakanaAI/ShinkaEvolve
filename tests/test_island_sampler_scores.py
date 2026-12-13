@@ -230,3 +230,14 @@ def test_proportional_shifts_before_temperature_scaling(conn):
     _sampler(conn, "proportional", [-1e308, 1e308])
 
     assert _probabilities(sampler, 2) == pytest.approx([0.0, 1.0])
+
+    high_temp = ProportionalIslandSampler(conn.cursor(), conn, None, temperature=1e308)
+    expected = np.exp([-2.0, 0.0]) / np.exp([-2.0, 0.0]).sum()
+
+    assert _probabilities(high_temp, 2) == pytest.approx(expected)
+
+    moderate_temp = ProportionalIslandSampler(
+        conn.cursor(), conn, None, temperature=1.5
+    )
+
+    assert _probabilities(moderate_temp, 2) == pytest.approx([0.0, 1.0])
