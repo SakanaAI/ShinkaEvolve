@@ -559,4 +559,36 @@ class TestRecomputeDeduplicatesProgramIds:
         finally:
             db.close()
 
+    def test_recompute_keeps_healed_program_count_at_least_correct_count(self) -> None:
+        """Even under a partial score map, healed program_count never drops below correct_program_count."""
+        db = SystemPromptDatabase(SystemPromptConfig(db_path=None))
+        try:
+            db.add(
+                SystemPrompt(
+                    id="prompt_unmapped",
+                    prompt_text="unmapped",
+                    program_count=2,
+                    correct_program_count=2,
+                    total_percentile=1.6,
+                    fitness=0.8,
+                    program_scores=[8.0, 8.0],
+                    program_ids=["prog-missing", "prog-missing"],
+                )
+            )
+
+            db.recompute_all_percentiles(
+                [10.0, 5.0],
+                {"prog-other": 10.0},
+            )
+
+            row = db.get("prompt_unmapped")
+            assert row is not None
+            assert row.program_ids == ["prog-missing"]
+            assert row.correct_program_count == 2
+            assert row.program_count == 2
+            assert row.program_count >= row.correct_program_count
+            assert row.fitness == pytest.approx(0.8)
+        finally:
+            db.close()
+
 

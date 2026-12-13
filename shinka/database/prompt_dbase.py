@@ -1316,14 +1316,12 @@ class SystemPromptDatabase:
                         non_program_trials = max(
                             0, prompt.program_count - len(prompt.program_ids)
                         )
-                        repaired_program_count = (
-                            len(unique_program_ids) + non_program_trials
-                        )
-                        trials = max(
-                            repaired_program_count, prompt.correct_program_count
+                        repaired_program_count = max(
+                            len(unique_program_ids) + non_program_trials,
+                            prompt.correct_program_count,
                         )
                         repaired_fitness = fitness_per_trial(
-                            prompt.total_percentile, trials
+                            prompt.total_percentile, repaired_program_count
                         )
                         self.cursor.execute(
                             """
@@ -1362,9 +1360,6 @@ class SystemPromptDatabase:
                     non_program_trials = max(
                         0, prompt.program_count - len(prompt.program_ids)
                     )
-                    repaired_program_count = (
-                        len(unique_program_ids) + non_program_trials
-                    )
                     raw_correct_matches = sum(
                         1 for pid in prompt.program_ids if pid in program_id_to_score
                     )
@@ -1374,6 +1369,10 @@ class SystemPromptDatabase:
                     repaired_correct_count = max(
                         len(scores_for_prompt),
                         prompt.correct_program_count - duplicate_correct_removed,
+                    )
+                    repaired_program_count = max(
+                        len(unique_program_ids) + non_program_trials,
+                        repaired_correct_count,
                     )
                     repaired_program_scores = (
                         scores_for_prompt
