@@ -1,6 +1,7 @@
 """Regression tests for atomic and idempotent SystemPromptDatabase updates."""
 
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -10,6 +11,7 @@ from shinka.database.prompt_dbase import (
     SystemPrompt,
     SystemPromptConfig,
     SystemPromptDatabase,
+    prompt_db_retry,
 )
 
 
@@ -174,14 +176,172 @@ class TestAtomicPromptDbWrites:
                     parent_id="p0",
                     generation=1,
                     patch_type="diff",
+                    fitness=0.8,
+                    program_count=3,
+                    correct_program_count=3,
                 )
             )
 
             assert meta_calls == 2
             assert db.last_generation == 1
+            assert db.best_prompt_id == "p1"
             assert _stored_metadata(db_path, "last_generation") == "1"
+            assert _stored_metadata(db_path, "best_prompt_id") == "p1"
             assert db.get("p1") is not None
             assert {p.id for p in db.get_archive()} == {"p0", "p1"}
+        finally:
+            db.close()
+
+    def test_inner_retry_bypasses_when_inside_write_transaction(
+        self, tmp_path: Path
+    ) -> None:
+        db = SystemPromptDatabase(SystemPromptConfig(db_path=str(tmp_path / "inner.sqlite")))
+        try:
+            attempts = 0
+
+            class _FakeDB:
+                def __init__(self, conn: sqlite3.Connection) -> None:
+                    self.conn = conn
+
+                @prompt_db_retry(max_retries=5, initial_delay=0.0)
+                def inner(self) -> None:
+                    nonlocal attempts
+                    attempts += 1
+                    raise sqlite3.OperationalError("database is locked")
+
+            fake = _FakeDB(db.conn)  # type: ignore[arg-type]
+            with pytest.raises(sqlite3.OperationalError):
+                with db._write_transaction():
+                    fake.inner()
+
+            assert attempts == 1
+            assert db.conn is not None
+            assert not db.conn.in_transaction
+        finally:
+            db.close()
+
+    def test_get_best_prompt_persists_metadata_after_transient_error(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "best_read.sqlite"
+        db = SystemPromptDatabase(
+            SystemPromptConfig(db_path=str(db_path), min_programs_for_fitness=1)
+        )
+        try:
+            db.add(SystemPrompt(id="p1", prompt_text="p1"))
+            db.update_fitness("p1", 0.7, program_id="prog-1", program_score=7.0)
+            db._update_metadata_in_db("best_prompt_id", None)
+            db.best_prompt_id = None
+
+            orig_meta = db._update_metadata_in_db
+            calls = 0
+
+            def fail_once(key: str, value: Optional[str]) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise sqlite3.OperationalError("database is locked")
+                orig_meta(key, value)
+
+            db._update_metadata_in_db = fail_once  # type: ignore[method-assign]
+            best = db.get_best_prompt()
+
+            assert calls == 2
+            assert best is not None
+            assert best.id == "p1"
+            assert db.best_prompt_id == "p1"
+            assert _stored_metadata(db_path, "best_prompt_id") == "p1"
+        finally:
+            db.close()
+
+    def test_bring_stored_fitness_to_trial_rule_is_transactional(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "migrate.sqlite"
+        db = SystemPromptDatabase(SystemPromptConfig(db_path=str(db_path)))
+        try:
+            db.add(
+                SystemPrompt(
+                    id="p1",
+                    prompt_text="p1",
+                    program_count=4,
+                    correct_program_count=1,
+                    total_percentile=0.8,
+                    fitness=0.8,
+                )
+            )
+            assert db._bring_stored_fitness_to_trial_rule() is True
+            assert db.conn is not None
+            assert not db.conn.in_transaction
+            row = db.get("p1")
+            assert row is not None
+            assert row.fitness == pytest.approx(0.2)
+        finally:
+            db.close()
+
+    def test_update_fitness_retries_under_real_sqlite_write_lock(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "real_lock.sqlite"
+        db = SystemPromptDatabase(SystemPromptConfig(db_path=str(db_path)))
+        try:
+            db.add(SystemPrompt(id="p_lock", prompt_text="locked"))
+            assert db.conn is not None
+            db.conn.execute("PRAGMA busy_timeout = 10;")
+
+            # Hold a real SQLite RESERVED write lock from a second connection.
+            locked = threading.Event()
+            release_now = threading.Event()
+            released = threading.Event()
+
+            def hold_write_lock() -> None:
+                blocker = sqlite3.connect(str(db_path), timeout=5.0)
+                try:
+                    blocker.execute("BEGIN IMMEDIATE")
+                    locked.set()
+                    release_now.wait(timeout=5.0)
+                    blocker.rollback()
+                finally:
+                    blocker.close()
+                    released.set()
+
+            thread = threading.Thread(target=hold_write_lock)
+            thread.start()
+            try:
+                assert locked.wait(timeout=5.0)
+                sleep_calls = 0
+
+                def release_on_first_retry(_delay: float) -> None:
+                    nonlocal sleep_calls
+                    sleep_calls += 1
+                    release_now.set()
+                    assert released.wait(timeout=5.0)
+
+                with pytest.MonkeyPatch.context() as mp:
+                    mp.setattr(
+                        "shinka.database.prompt_dbase.time.sleep",
+                        release_on_first_retry,
+                    )
+                    db.update_fitness(
+                        "p_lock",
+                        percentile=0.85,
+                        program_id="prog-lock",
+                        correct=True,
+                        program_score=8.5,
+                    )
+            finally:
+                release_now.set()
+                thread.join(timeout=5.0)
+
+            assert released.is_set()
+            assert sleep_calls == 1
+            row = db.get("p_lock")
+            assert row is not None
+            assert row.program_count == 1
+            assert row.correct_program_count == 1
+            assert row.program_ids == ["prog-lock"]
+            assert row.program_scores == [8.5]
+            assert row.fitness == pytest.approx(0.85)
         finally:
             db.close()
 

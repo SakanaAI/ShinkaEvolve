@@ -64,7 +64,7 @@ def prompt_db_retry(max_retries=5, initial_delay=0.1, backoff_factor=2):
             # enclosing write_transaction rolls back before retrying.
             db = args[0] if args else None
             conn = getattr(db, "conn", None)
-            if conn is not None and conn.in_transaction:
+            if getattr(conn, "in_transaction", False):
                 return func(*args, **kwargs)
 
             delay = initial_delay
@@ -463,17 +463,17 @@ class SystemPromptDatabase:
         if not self.cursor or not self.conn:
             raise ConnectionError("Prompt DB not connected.")
         trials = "MAX(program_count, correct_program_count)"
-        self.cursor.execute(
-            f"""
-            UPDATE system_prompts
-            SET fitness = total_percentile / {trials}
-            WHERE total_percentile > 0
-              AND {trials} > 0
-              AND ABS(fitness - total_percentile / {trials}) > 1e-9
-            """
-        )
-        rewritten = self.cursor.rowcount
-        self.conn.commit()
+        with self._write_transaction():
+            self.cursor.execute(
+                f"""
+                UPDATE system_prompts
+                SET fitness = total_percentile / {trials}
+                WHERE total_percentile > 0
+                  AND {trials} > 0
+                  AND ABS(fitness - total_percentile / {trials}) > 1e-9
+                """
+            )
+            rewritten = self.cursor.rowcount
         if rewritten > 0:
             logger.info(
                 "Rewrote the stored fitness of %s prompt(s) as the mean "
@@ -1031,9 +1031,9 @@ class SystemPromptDatabase:
         if row:
             prompt = self._prompt_from_row(row)
             if prompt and self.best_prompt_id != prompt.id:
-                self.best_prompt_id = prompt.id
                 if not self.read_only:
-                    self._update_metadata_in_db("best_prompt_id", self.best_prompt_id)
+                    self._update_metadata_in_db("best_prompt_id", prompt.id)
+                self.best_prompt_id = prompt.id
             return prompt
 
         return None
