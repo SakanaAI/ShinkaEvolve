@@ -197,6 +197,21 @@ def test_weighted_scales_before_exponentiation(conn):
     assert _probabilities(steep, 2) == pytest.approx([0.0, 1.0])
 
 
+def test_weighted_handles_steep_count_weight_without_overflow(conn):
+    _sampler(conn, "weighted", [1.0, 2.0], counts=[1, 4])
+    steep_unequal = WeightedIslandSampler(
+        conn.cursor(), conn, None, count_weight=2000.0
+    )
+
+    assert _probabilities(steep_unequal, 2) == pytest.approx([1.0, 0.0])
+
+    conn.execute("DELETE FROM programs")
+    _sampler(conn, "weighted", [1.0, 2.0], counts=[1000, 1000])
+    steep_equal = WeightedIslandSampler(conn.cursor(), conn, None, count_weight=2000.0)
+
+    assert _probabilities(steep_equal, 2) == pytest.approx([1 / 3, 2 / 3])
+
+
 def test_proportional_shifts_before_temperature_scaling(conn):
     _sampler(conn, "proportional", [0.0, 1e308])
     sampler = ProportionalIslandSampler(conn.cursor(), conn, None, temperature=0.5)

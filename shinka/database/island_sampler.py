@@ -233,9 +233,12 @@ class WeightedIslandSampler(IslandSampler):
             fitness_values = fitness_values / best
 
         # Weight = fitness^fitness_weight / count^count_weight
-        # More fitness -> higher weight, more programs -> lower weight
-        count_ratios = count_values / np.min(count_values)
-        weights = fitness_values**self.fitness_weight / count_ratios**self.count_weight
+        # More fitness -> higher weight, more programs -> lower weight.
+        # Keep inverse count ratios in (0, 1] so steep count_weight cannot overflow.
+        inv_count_ratios = np.min(count_values) / count_values
+        weights = (fitness_values**self.fitness_weight) * (
+            inv_count_ratios**self.count_weight
+        )
 
         # Normalize to probabilities
         total = np.sum(weights)
