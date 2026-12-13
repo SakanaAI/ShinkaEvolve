@@ -212,6 +212,14 @@ def test_weighted_handles_steep_count_weight_without_overflow(conn):
     assert _probabilities(steep_equal, 2) == pytest.approx([1 / 3, 2 / 3])
 
 
+def test_weighted_preserves_precision_on_clustered_negative_scores(conn):
+    base = -89124.91083656307
+    step = np.spacing(abs(base))
+    sampler = _sampler(conn, "weighted", [base, base + step, base + 2 * step])
+
+    assert _probabilities(sampler, 3) == pytest.approx([2 / 9, 3 / 9, 4 / 9])
+
+
 def test_proportional_shifts_before_temperature_scaling(conn):
     _sampler(conn, "proportional", [0.0, 1e308])
     sampler = ProportionalIslandSampler(conn.cursor(), conn, None, temperature=0.5)

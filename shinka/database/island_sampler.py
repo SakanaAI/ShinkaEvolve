@@ -217,16 +217,20 @@ class WeightedIslandSampler(IslandSampler):
         worst = float(np.min(fitness_values))
         best = float(np.max(fitness_values))
         if worst < 0:
-            # Scale before subtracting/shifting so extreme finite scores
-            # (e.g. -1e308 or [-1e308, 1e308]) cannot overflow span, shift,
-            # power, or sum. Maps [worst, best] linearly into [0.5, 1.0],
-            # keeping the exact 2:1 best-to-worst ratio of score - worst + span.
-            scale = max(abs(worst), abs(best))
-            scaled = fitness_values / scale
-            scaled_worst = float(np.min(scaled))
-            span = float(np.max(scaled)) - scaled_worst
-            if span > 0:
-                fitness_values = 0.5 * (1.0 + (scaled - scaled_worst) / span)
+            # Map [worst, best] linearly into [0.5, 1.0], keeping the exact
+            # 2:1 best-to-worst ratio of score - worst + span while preventing
+            # shift, power, and sum overflow. Pre-scale only when best - worst
+            # itself overflows so closely spaced negative scores keep exact
+            # subtraction.
+            span = best - worst
+            if not math.isfinite(span):
+                scale = max(abs(worst), abs(best))
+                scaled = fitness_values / scale
+                scaled_worst = float(np.min(scaled))
+                scaled_span = float(np.max(scaled)) - scaled_worst
+                fitness_values = 0.5 * (1.0 + (scaled - scaled_worst) / scaled_span)
+            elif span > 0:
+                fitness_values = 0.5 * (1.0 + (fitness_values - worst) / span)
             else:
                 fitness_values = np.ones_like(fitness_values)
         elif best > 0:
