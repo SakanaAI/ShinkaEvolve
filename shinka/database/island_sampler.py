@@ -160,9 +160,17 @@ class ProportionalIslandSampler(IslandSampler):
 
         # Boltzmann distribution: exp(fitness / temperature). It only depends
         # on score differences, so subtract the maximum first: every exponent
-        # is then <= 0 and large scores cannot overflow.
-        scaled = fitness_values / self.temperature
-        exp_values = np.exp(scaled - np.max(scaled))
+        # is then <= 0 and large scores cannot overflow to +inf. If subtracting
+        # overflows to -inf while temperature > 1, divide first so large-scale
+        # temperatures keep their exact Boltzmann weights.
+        best = np.max(fitness_values)
+        with np.errstate(over="ignore"):
+            diff = fitness_values - best
+            if self.temperature > 1.0 and not np.all(np.isfinite(diff)):
+                scaled = fitness_values / self.temperature - best / self.temperature
+            else:
+                scaled = diff / self.temperature
+        exp_values = np.exp(scaled)
         return exp_values / np.sum(exp_values)
 
     def sample_island(self, initialized_islands: List[int]) -> int:
@@ -213,14 +221,35 @@ class WeightedIslandSampler(IslandSampler):
             dtype=float,
         )
         fitness_values = self._best_fitness_values(initialized_islands)
-        worst = np.min(fitness_values)
+        worst = float(np.min(fitness_values))
+        best = float(np.max(fitness_values))
         if worst < 0:
-            span = np.max(fitness_values) - worst
-            fitness_values = fitness_values - worst + (span if span > 0 else 1.0)
+            # Map [worst, best] linearly into [0.5, 1.0], keeping the exact
+            # 2:1 best-to-worst ratio of score - worst + span while preventing
+            # shift, power, and sum overflow. Pre-scale only when best - worst
+            # itself overflows so closely spaced negative scores keep exact
+            # subtraction.
+            span = best - worst
+            if not math.isfinite(span):
+                scale = max(abs(worst), abs(best))
+                scaled = fitness_values / scale
+                scaled_worst = float(np.min(scaled))
+                scaled_span = float(np.max(scaled)) - scaled_worst
+                fitness_values = 0.5 * (1.0 + (scaled - scaled_worst) / scaled_span)
+            elif span > 0:
+                fitness_values = 0.5 * (1.0 + (fitness_values - worst) / span)
+            else:
+                fitness_values = np.ones_like(fitness_values)
+        elif best > 0:
+            fitness_values = fitness_values / best
 
         # Weight = fitness^fitness_weight / count^count_weight
-        # More fitness -> higher weight, more programs -> lower weight
-        weights = fitness_values**self.fitness_weight / count_values**self.count_weight
+        # More fitness -> higher weight, more programs -> lower weight.
+        # Keep inverse count ratios in (0, 1] so steep count_weight cannot overflow.
+        inv_count_ratios = np.min(count_values) / count_values
+        weights = (fitness_values**self.fitness_weight) * (
+            inv_count_ratios**self.count_weight
+        )
 
         # Normalize to probabilities
         total = np.sum(weights)

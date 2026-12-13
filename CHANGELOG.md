@@ -106,6 +106,15 @@ All notable changes to `shinka-evolve` are documented in this file.
 
 ### Fixed
 
+- Keep `WeightedIslandSampler` and `ProportionalIslandSampler` numerically
+  stable on extreme finite scores in PR #264. `WeightedIslandSampler` now
+  scales scores into `[0.5, 1.0]` / `[0.0, 1.0]` and multiplies by bounded
+  inverse count ratios so extreme finite scores or steep weights do not
+  overflow to a uniform fallback, while keeping exact differences when the
+  score span is finite. `ProportionalIslandSampler` shifts by the maximum
+  before temperature scaling and falls back to pre-division when
+  `temperature > 1` and subtraction overflows. Thanks to @yjhannis for
+  reporting #263.
 - Make `SystemPromptDatabase` fitness updates atomic and idempotent per
   `program_id` in PR #265. `update_fitness`, `add`,
   `recompute_all_percentiles`, and stored-fitness migration now run inside a
