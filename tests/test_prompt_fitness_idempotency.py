@@ -1,0 +1,186 @@
+"""Regression tests for atomic and idempotent SystemPromptDatabase updates."""
+
+import sqlite3
+from pathlib import Path
+from typing import Optional
+
+import pytest
+
+from shinka.database.prompt_dbase import (
+    SystemPrompt,
+    SystemPromptConfig,
+    SystemPromptDatabase,
+)
+
+
+def _stored_metadata(db_path: Path, key: str) -> Optional[str]:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        row = conn.execute(
+            "SELECT value FROM prompt_metadata_store WHERE key = ?", (key,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return row[0] if row else None
+
+
+class TestAtomicPromptDbWrites:
+    """Retryable prompt DB writes roll back cleanly instead of split-committing."""
+
+    @pytest.fixture(autouse=True)
+    def _no_retry_sleep(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("shinka.database.prompt_dbase.time.sleep", lambda _: None)
+
+    def test_update_fitness_rolls_back_on_best_prompt_retry(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "retry.sqlite"
+        cfg = SystemPromptConfig(db_path=str(db_path), min_programs_for_fitness=2)
+        db = SystemPromptDatabase(cfg)
+        try:
+            db.add(SystemPrompt(id="p_retry", prompt_text="prompt"))
+            orig_best = db._update_best_prompt
+            calls = 0
+
+            def fail_once() -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise sqlite3.OperationalError("database is locked")
+                orig_best()
+
+            db._update_best_prompt = fail_once  # type: ignore[method-assign]
+            db.update_fitness(
+                "p_retry",
+                percentile=0.9,
+                program_id="prog-retry",
+                correct=True,
+                program_score=9.0,
+            )
+
+            assert calls == 2
+            row = db.get("p_retry")
+            assert row is not None
+            assert row.program_count == 1
+            assert row.correct_program_count == 1
+            assert row.program_ids == ["prog-retry"]
+            assert row.program_scores == [9.0]
+            assert row.fitness == pytest.approx(0.9)
+        finally:
+            db.close()
+
+    def test_update_fitness_rolls_back_anonymous_failed_trial_on_retry(
+        self, tmp_path: Path
+    ) -> None:
+        """A failed patch trial (program_id=None) also counts once across retry."""
+        db_path = tmp_path / "retry_none.sqlite"
+        cfg = SystemPromptConfig(db_path=str(db_path))
+        db = SystemPromptDatabase(cfg)
+        try:
+            db.add(SystemPrompt(id="p_none", prompt_text="prompt"))
+            orig_archive = db._update_archive
+            calls = 0
+
+            def fail_once(prompt: SystemPrompt, force: bool = False) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise sqlite3.OperationalError("database is locked")
+                orig_archive(prompt, force=force)
+
+            db._update_archive = fail_once  # type: ignore[method-assign]
+            db.update_fitness(
+                "p_none",
+                percentile=0.0,
+                program_id=None,
+                correct=False,
+                program_score=0.0,
+            )
+
+            assert calls == 2
+            row = db.get("p_none")
+            assert row is not None
+            assert row.program_count == 1
+            assert row.correct_program_count == 0
+            assert row.program_ids == []
+            assert row.program_scores == []
+        finally:
+            db.close()
+
+    def test_update_fitness_restores_best_prompt_id_after_rollback(
+        self, tmp_path: Path
+    ) -> None:
+        """If persisting best_prompt_id fails, rollback restores cached state so retry writes it."""
+        db_path = tmp_path / "best_rollback.sqlite"
+        cfg = SystemPromptConfig(db_path=str(db_path), min_programs_for_fitness=1)
+        db = SystemPromptDatabase(cfg)
+        try:
+            db.add(SystemPrompt(id="p_first", prompt_text="first"))
+            db.add(SystemPrompt(id="p_second", prompt_text="second"))
+            db.update_fitness(
+                "p_first", percentile=0.4, program_id="prog-1", program_score=4.0
+            )
+            assert db.best_prompt_id == "p_first"
+
+            orig_meta = db._update_metadata_in_db
+            meta_calls = 0
+
+            def fail_once(key: str, value: Optional[str]) -> None:
+                nonlocal meta_calls
+                meta_calls += 1
+                if meta_calls == 1:
+                    raise sqlite3.OperationalError("database is locked")
+                orig_meta(key, value)
+
+            db._update_metadata_in_db = fail_once  # type: ignore[method-assign]
+            db.update_fitness(
+                "p_second", percentile=0.9, program_id="prog-2", program_score=9.0
+            )
+
+            assert meta_calls == 2
+            assert db.best_prompt_id == "p_second"
+            assert _stored_metadata(db_path, "best_prompt_id") == "p_second"
+            second = db.get("p_second")
+            assert second is not None
+            assert second.program_count == 1
+            assert second.program_ids == ["prog-2"]
+        finally:
+            db.close()
+
+    def test_add_rolls_back_and_retries_without_integrity_error(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "add_retry.sqlite"
+        cfg = SystemPromptConfig(db_path=str(db_path))
+        db = SystemPromptDatabase(cfg)
+        try:
+            db.add(SystemPrompt(id="p0", prompt_text="root", generation=0))
+            orig_meta = db._update_metadata_in_db
+            meta_calls = 0
+
+            def fail_once(key: str, value: Optional[str]) -> None:
+                nonlocal meta_calls
+                if key == "last_generation":
+                    meta_calls += 1
+                    if meta_calls == 1:
+                        raise sqlite3.OperationalError("database is locked")
+                orig_meta(key, value)
+
+            db._update_metadata_in_db = fail_once  # type: ignore[method-assign]
+            db.add(
+                SystemPrompt(
+                    id="p1",
+                    prompt_text="child",
+                    parent_id="p0",
+                    generation=1,
+                    patch_type="diff",
+                )
+            )
+
+            assert meta_calls == 2
+            assert db.last_generation == 1
+            assert _stored_metadata(db_path, "last_generation") == "1"
+            assert db.get("p1") is not None
+            assert {p.id for p in db.get_archive()} == {"p0", "p1"}
+        finally:
+            db.close()
