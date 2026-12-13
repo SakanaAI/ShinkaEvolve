@@ -11,11 +11,14 @@ import logging
 import sqlite3
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from functools import wraps
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 import numpy as np
+
+from .write_transaction import write_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +60,13 @@ def prompt_db_retry(max_retries=5, initial_delay=0.1, backoff_factor=2):
     def decorator(func):
         @wraps(func)
         def wrapper(*args, **kwargs):
+            # Inside an open transaction, let SQLite errors unwind so the
+            # enclosing write_transaction rolls back before retrying.
+            db = args[0] if args else None
+            conn = getattr(db, "conn", None)
+            if getattr(conn, "in_transaction", False):
+                return func(*args, **kwargs)
+
             delay = initial_delay
             for i in range(max_retries):
                 try:
@@ -453,17 +463,17 @@ class SystemPromptDatabase:
         if not self.cursor or not self.conn:
             raise ConnectionError("Prompt DB not connected.")
         trials = "MAX(program_count, correct_program_count)"
-        self.cursor.execute(
-            f"""
-            UPDATE system_prompts
-            SET fitness = total_percentile / {trials}
-            WHERE total_percentile > 0
-              AND {trials} > 0
-              AND ABS(fitness - total_percentile / {trials}) > 1e-9
-            """
-        )
-        rewritten = self.cursor.rowcount
-        self.conn.commit()
+        with self._write_transaction():
+            self.cursor.execute(
+                f"""
+                UPDATE system_prompts
+                SET fitness = total_percentile / {trials}
+                WHERE total_percentile > 0
+                  AND {trials} > 0
+                  AND ABS(fitness - total_percentile / {trials}) > 1e-9
+                """
+            )
+            rewritten = self.cursor.rowcount
         if rewritten > 0:
             logger.info(
                 "Rewrote the stored fitness of %s prompt(s) as the mean "
@@ -503,15 +513,30 @@ class SystemPromptDatabase:
             if not self.read_only:
                 self._update_metadata_in_db("best_prompt_id", None)
 
+    @contextmanager
+    def _write_transaction(self) -> Iterator[None]:
+        """Join an open write transaction or own one, restoring cached state on rollback."""
+        if not self.conn:
+            raise ConnectionError("Prompt DB not connected.")
+        prev_best_prompt_id = self.best_prompt_id
+        prev_last_generation = self.last_generation
+        try:
+            with write_transaction(self.conn):
+                yield
+        except BaseException:
+            self.best_prompt_id = prev_best_prompt_id
+            self.last_generation = prev_last_generation
+            raise
+
     @prompt_db_retry()
     def _update_metadata_in_db(self, key: str, value: Optional[str]):
         if not self.cursor or not self.conn:
             raise ConnectionError("Prompt DB not connected.")
-        self.cursor.execute(
-            "INSERT OR REPLACE INTO prompt_metadata_store (key, value) VALUES (?, ?)",
-            (key, value),
-        )
-        self.conn.commit()
+        with self._write_transaction():
+            self.cursor.execute(
+                "INSERT OR REPLACE INTO prompt_metadata_store (key, value) VALUES (?, ?)",
+                (key, value),
+            )
 
     @prompt_db_retry()
     def _count_prompts_in_db(self) -> int:
@@ -542,69 +567,65 @@ class SystemPromptDatabase:
         program_ids_json = json.dumps(prompt.program_ids or [])
         metadata_json = json.dumps(prompt.metadata or {})
 
-        # Begin transaction
-        self.conn.execute("BEGIN TRANSACTION")
-
         try:
-            self.cursor.execute(
-                """
-                INSERT INTO system_prompts
-                   (id, prompt_text, name, description, parent_id, generation,
-                    program_generation, patch_type, timestamp, program_count,
-                    correct_program_count, total_percentile, total_improvement,
-                    fitness, program_scores, program_ids, metadata)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    prompt.id,
-                    prompt.prompt_text,
-                    prompt.name,
-                    prompt.description,
-                    prompt.parent_id,
-                    prompt.generation,
-                    prompt.program_generation,
-                    prompt.patch_type,
-                    prompt.timestamp,
-                    prompt.program_count,
-                    prompt.correct_program_count,
-                    prompt.total_percentile,
-                    prompt.total_improvement,
-                    prompt.fitness,
-                    program_scores_json,
-                    program_ids_json,
-                    metadata_json,
-                ),
-            )
+            with self._write_transaction():
+                self.cursor.execute(
+                    """
+                    INSERT INTO system_prompts
+                       (id, prompt_text, name, description, parent_id, generation,
+                        program_generation, patch_type, timestamp, program_count,
+                        correct_program_count, total_percentile, total_improvement,
+                        fitness, program_scores, program_ids, metadata)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        prompt.id,
+                        prompt.prompt_text,
+                        prompt.name,
+                        prompt.description,
+                        prompt.parent_id,
+                        prompt.generation,
+                        prompt.program_generation,
+                        prompt.patch_type,
+                        prompt.timestamp,
+                        prompt.program_count,
+                        prompt.correct_program_count,
+                        prompt.total_percentile,
+                        prompt.total_improvement,
+                        prompt.fitness,
+                        program_scores_json,
+                        program_ids_json,
+                        metadata_json,
+                    ),
+                )
 
-            self.conn.commit()
-            logger.info(
-                "SystemPrompt %s added to DB - generation: %s, patch_type: %s",
-                prompt.id,
-                prompt.generation,
-                prompt.patch_type,
-            )
+                # Update archive - force add for newly evolved prompts (those with a parent)
+                # This ensures new prompts get a chance to be sampled and evaluated
+                is_evolved = prompt.parent_id is not None
+                self._update_archive(prompt, force=is_evolved)
 
+                # Update best prompt tracking
+                self._update_best_prompt()
+
+                # Update generation tracking
+                if prompt.generation > self.last_generation:
+                    self._update_metadata_in_db(
+                        "last_generation", str(prompt.generation)
+                    )
+                    self.last_generation = prompt.generation
         except sqlite3.IntegrityError as e:
-            self.conn.rollback()
             logger.error(f"IntegrityError for prompt {prompt.id}: {e}")
             raise
         except Exception as e:
-            self.conn.rollback()
             logger.error(f"Error adding prompt {prompt.id}: {e}")
             raise
 
-        # Update archive - force add for newly evolved prompts (those with a parent)
-        # This ensures new prompts get a chance to be sampled and evaluated
-        is_evolved = prompt.parent_id is not None
-        self._update_archive(prompt, force=is_evolved)
-
-        # Update best prompt tracking
-        self._update_best_prompt()
-
-        # Update generation tracking
-        if prompt.generation > self.last_generation:
-            self.last_generation = prompt.generation
-            self._update_metadata_in_db("last_generation", str(self.last_generation))
+        logger.info(
+            "SystemPrompt %s added to DB - generation: %s, patch_type: %s",
+            prompt.id,
+            prompt.generation,
+            prompt.patch_type,
+        )
 
         if verbose:
             logger.info(
@@ -885,80 +906,89 @@ class SystemPromptDatabase:
         if not self.cursor or not self.conn:
             raise ConnectionError("Prompt DB not connected.")
 
-        # Get current values
-        prompt = self.get(prompt_id)
-        if not prompt:
-            logger.warning(f"Prompt {prompt_id} not found for fitness update")
-            return
+        with self._write_transaction():
+            # Get current values
+            prompt = self.get(prompt_id)
+            if not prompt:
+                logger.warning(f"Prompt {prompt_id} not found for fitness update")
+                return
 
-        # Update values - always increment program_count
-        new_count = prompt.program_count + 1
-        new_correct_count = prompt.correct_program_count
-        new_total_percentile = prompt.total_percentile
-        new_total_improvement = prompt.total_improvement
-        new_program_scores = prompt.program_scores.copy()
+            if program_id and program_id in prompt.program_ids:
+                logger.debug(
+                    f"Program {program_id} already attributed to prompt "
+                    f"{prompt_id[:8]}...; skipping duplicate fitness update"
+                )
+                return
 
-        # Only a correct program adds a percentile
-        if correct:
-            new_correct_count += 1
-            new_total_percentile += percentile
-            new_total_improvement += improvement
-            new_program_scores.append(program_score)
+            # Update values - always increment program_count
+            old_fitness = prompt.fitness
+            new_count = prompt.program_count + 1
+            new_correct_count = prompt.correct_program_count
+            new_total_percentile = prompt.total_percentile
+            new_total_improvement = prompt.total_improvement
+            new_program_scores = prompt.program_scores.copy()
 
-        new_fitness = fitness_per_trial(new_total_percentile, new_count)
+            # Only a correct program adds a percentile
+            if correct:
+                new_correct_count += 1
+                new_total_percentile += percentile
+                new_total_improvement += improvement
+                new_program_scores.append(program_score)
 
-        # Update program_ids list
-        new_program_ids = prompt.program_ids.copy()
-        if program_id:
-            new_program_ids.append(program_id)
+            new_fitness = fitness_per_trial(new_total_percentile, new_count)
 
-        # Serialize lists to JSON
-        program_scores_json = json.dumps(new_program_scores)
-        program_ids_json = json.dumps(new_program_ids)
+            # Update program_ids list
+            new_program_ids = prompt.program_ids.copy()
+            if program_id:
+                new_program_ids.append(program_id)
 
-        # Update database
-        self.cursor.execute(
-            """
-            UPDATE system_prompts
-            SET program_count = ?,
-                correct_program_count = ?,
-                total_percentile = ?,
-                total_improvement = ?,
-                fitness = ?,
-                program_scores = ?,
-                program_ids = ?
-            WHERE id = ?
-            """,
-            (
-                new_count,
-                new_correct_count,
-                new_total_percentile,
-                new_total_improvement,
-                new_fitness,
-                program_scores_json,
-                program_ids_json,
-                prompt_id,
-            ),
-        )
-        self.conn.commit()
+            # Serialize lists to JSON
+            program_scores_json = json.dumps(new_program_scores)
+            program_ids_json = json.dumps(new_program_ids)
+
+            # Update database
+            self.cursor.execute(
+                """
+                UPDATE system_prompts
+                SET program_count = ?,
+                    correct_program_count = ?,
+                    total_percentile = ?,
+                    total_improvement = ?,
+                    fitness = ?,
+                    program_scores = ?,
+                    program_ids = ?
+                WHERE id = ?
+                """,
+                (
+                    new_count,
+                    new_correct_count,
+                    new_total_percentile,
+                    new_total_improvement,
+                    new_fitness,
+                    program_scores_json,
+                    program_ids_json,
+                    prompt_id,
+                ),
+            )
+
+            # Re-evaluate archive membership and best prompt in the same transaction
+            prompt.program_count = new_count
+            prompt.correct_program_count = new_correct_count
+            prompt.total_percentile = new_total_percentile
+            prompt.total_improvement = new_total_improvement
+            prompt.program_scores = new_program_scores
+            prompt.program_ids = new_program_ids
+            prompt.fitness = new_fitness
+            self._update_archive(prompt)
+            self._update_best_prompt()
 
         logger.debug(
             f"Updated prompt {prompt_id[:8]}... fitness: "
-            f"{prompt.fitness:.4f} -> {new_fitness:.4f} "
+            f"{old_fitness:.4f} -> {new_fitness:.4f} "
             f"(percentile={percentile:.4f}, score={program_score:.4f}, "
             f"correct={correct}, total={new_count}, "
             f"correct_count={new_correct_count})"
         )
-
-        # Re-evaluate archive membership
-        prompt.program_count = new_count
-        prompt.correct_program_count = new_correct_count
-        prompt.total_percentile = new_total_percentile
-        prompt.total_improvement = new_total_improvement
-        prompt.program_scores = new_program_scores
-        prompt.fitness = new_fitness
-        self._update_archive(prompt)
-        self._update_best_prompt()
 
     @prompt_db_retry()
     def get_best_prompt(self) -> Optional[SystemPrompt]:
@@ -1001,9 +1031,9 @@ class SystemPromptDatabase:
         if row:
             prompt = self._prompt_from_row(row)
             if prompt and self.best_prompt_id != prompt.id:
-                self.best_prompt_id = prompt.id
                 if not self.read_only:
-                    self._update_metadata_in_db("best_prompt_id", self.best_prompt_id)
+                    self._update_metadata_in_db("best_prompt_id", prompt.id)
+                self.best_prompt_id = prompt.id
             return prompt
 
         return None
@@ -1046,84 +1076,82 @@ class SystemPromptDatabase:
             logger.debug("Archive update skipped.")
             return
 
-        # A member stays a member: its new score replaces nobody.
-        self.cursor.execute(
-            "SELECT 1 FROM prompt_archive WHERE prompt_id = ?", (prompt.id,)
-        )
-        if self.cursor.fetchone():
-            return
-
-        self.cursor.execute("SELECT COUNT(*) FROM prompt_archive")
-        count = (self.cursor.fetchone() or [0])[0]
-
-        if count < self.config.archive_size:
+        with self._write_transaction():
+            # A member stays a member: its new score replaces nobody.
             self.cursor.execute(
-                "INSERT OR IGNORE INTO prompt_archive (prompt_id) VALUES (?)",
-                (prompt.id,),
+                "SELECT 1 FROM prompt_archive WHERE prompt_id = ?", (prompt.id,)
             )
-        else:
-            # Archive is full, find worst to replace
-            self.cursor.execute(
-                """
-                SELECT a.prompt_id, p.fitness, p.program_count, 
-                       p.correct_program_count, p.timestamp
-                FROM prompt_archive a
-                JOIN system_prompts p ON a.prompt_id = p.id
-                """
-            )
-            archived_rows = self.cursor.fetchall()
-            if not archived_rows:
+            if self.cursor.fetchone():
+                return
+
+            self.cursor.execute("SELECT COUNT(*) FROM prompt_archive")
+            count = (self.cursor.fetchone() or [0])[0]
+
+            if count < self.config.archive_size:
                 self.cursor.execute(
                     "INSERT OR IGNORE INTO prompt_archive (prompt_id) VALUES (?)",
                     (prompt.id,),
                 )
-                self.conn.commit()
-                return
-
-            # Find worst prompt in archive
-            archive_prompts = []
-            for r_data in archived_rows:
-                archive_prompts.append(
-                    SystemPrompt(
-                        id=r_data["prompt_id"],
-                        prompt_text="",
-                        fitness=r_data["fitness"],
-                        program_count=r_data["program_count"],
-                        correct_program_count=r_data["correct_program_count"] or 0,
-                        timestamp=r_data["timestamp"],
-                    )
-                )
-
-            worst_in_archive = archive_prompts[0]
-            for p_archived in archive_prompts[1:]:
-                if self._is_better(worst_in_archive, p_archived):
-                    worst_in_archive = p_archived
-
-            # Force add: always replace worst (for newly evolved prompts)
-            # Normal add: only replace if new prompt is better
-            should_replace = force or self._is_better(prompt, worst_in_archive)
-
-            if should_replace:
+            else:
+                # Archive is full, find worst to replace
                 self.cursor.execute(
-                    "DELETE FROM prompt_archive WHERE prompt_id = ?",
-                    (worst_in_archive.id,),
+                    """
+                    SELECT a.prompt_id, p.fitness, p.program_count, 
+                           p.correct_program_count, p.timestamp
+                    FROM prompt_archive a
+                    JOIN system_prompts p ON a.prompt_id = p.id
+                    """
                 )
-                self.cursor.execute(
-                    "INSERT INTO prompt_archive (prompt_id) VALUES (?)",
-                    (prompt.id,),
-                )
-                if force:
-                    logger.info(
-                        f"Prompt {prompt.id[:8]}... force-added to archive, "
-                        f"replacing {worst_in_archive.id[:8]}..."
+                archived_rows = self.cursor.fetchall()
+                if not archived_rows:
+                    self.cursor.execute(
+                        "INSERT OR IGNORE INTO prompt_archive (prompt_id) VALUES (?)",
+                        (prompt.id,),
                     )
-                else:
-                    logger.info(
-                        f"Prompt {prompt.id[:8]}... replaced "
-                        f"{worst_in_archive.id[:8]}... in archive."
+                    return
+
+                # Find worst prompt in archive
+                archive_prompts = []
+                for r_data in archived_rows:
+                    archive_prompts.append(
+                        SystemPrompt(
+                            id=r_data["prompt_id"],
+                            prompt_text="",
+                            fitness=r_data["fitness"],
+                            program_count=r_data["program_count"],
+                            correct_program_count=r_data["correct_program_count"] or 0,
+                            timestamp=r_data["timestamp"],
+                        )
                     )
 
-        self.conn.commit()
+                worst_in_archive = archive_prompts[0]
+                for p_archived in archive_prompts[1:]:
+                    if self._is_better(worst_in_archive, p_archived):
+                        worst_in_archive = p_archived
+
+                # Force add: always replace worst (for newly evolved prompts)
+                # Normal add: only replace if new prompt is better
+                should_replace = force or self._is_better(prompt, worst_in_archive)
+
+                if should_replace:
+                    self.cursor.execute(
+                        "DELETE FROM prompt_archive WHERE prompt_id = ?",
+                        (worst_in_archive.id,),
+                    )
+                    self.cursor.execute(
+                        "INSERT INTO prompt_archive (prompt_id) VALUES (?)",
+                        (prompt.id,),
+                    )
+                    if force:
+                        logger.info(
+                            f"Prompt {prompt.id[:8]}... force-added to archive, "
+                            f"replacing {worst_in_archive.id[:8]}..."
+                        )
+                    else:
+                        logger.info(
+                            f"Prompt {prompt.id[:8]}... replaced "
+                            f"{worst_in_archive.id[:8]}... in archive."
+                        )
 
     @prompt_db_retry()
     def _update_best_prompt(self) -> None:
@@ -1160,9 +1188,9 @@ class SystemPromptDatabase:
         if best is None or best.id == self.best_prompt_id:
             return
 
-        self.best_prompt_id = best.id
         if not self.read_only:
-            self._update_metadata_in_db("best_prompt_id", self.best_prompt_id)
+            self._update_metadata_in_db("best_prompt_id", best.id)
+        self.best_prompt_id = best.id
 
         log_msg = f"New best prompt: {best.id[:8]}..."
         if current_best:
@@ -1214,6 +1242,7 @@ class SystemPromptDatabase:
         ancestors.reverse()
         return ancestors
 
+    @prompt_db_retry()
     def recompute_all_percentiles(
         self,
         all_program_scores: Optional[List[float]] = None,
@@ -1238,74 +1267,157 @@ class SystemPromptDatabase:
         if not self.cursor or not self.conn:
             raise ConnectionError("Prompt DB not connected.")
 
-        # Get all prompts with their scores
-        prompts = self.get_all_prompts()
+        with self._write_transaction():
+            # Get all prompts with their scores
+            prompts = self.get_all_prompts()
 
-        # Use provided scores or collect from prompts
-        if all_program_scores is not None:
-            all_scores = [s for s in all_program_scores if s is not None]
-        else:
-            # Fallback: collect all scores from all prompts
-            all_scores = []
-            for p in prompts:
-                all_scores.extend(p.program_scores)
-
-        if not all_scores:
-            logger.warning("No program scores found, skipping percentile recompute")
-            return
-
-        logger.info(
-            f"Recomputing percentiles for {len(prompts)} prompts "
-            f"using {len(all_scores)} total scores"
-        )
-
-        # Recompute percentiles for each prompt
-        for prompt in prompts:
-            # Get scores for this prompt's programs
-            if program_id_to_score is not None:
-                # Use current scores from main database (matches webUI)
-                scores_for_prompt = [
-                    program_id_to_score[pid]
-                    for pid in prompt.program_ids
-                    if pid in program_id_to_score
-                ]
+            # Use provided scores or collect from prompts
+            if all_program_scores is not None:
+                all_scores = [s for s in all_program_scores if s is not None]
             else:
-                # Fallback: use stored program_scores
-                scores_for_prompt = prompt.program_scores
+                # Fallback: collect all scores from all prompts
+                all_scores = []
+                for p in prompts:
+                    all_scores.extend(p.program_scores)
 
-            if not scores_for_prompt:
-                continue
+            if not all_scores:
+                logger.warning(
+                    "No program scores found, skipping percentile recompute"
+                )
+                return
 
-            # Compute percentile for each score
-            # Use strict "beats" (score > s) to match webUI calculation
-            # Divide by (n-1) to exclude self - best program should beat 100%
-            percentiles = []
-            num_other_programs = len(all_scores) - 1
-            for score in scores_for_prompt:
-                if num_other_programs <= 0:
-                    percentiles.append(1.0)  # Only program = 100%
-                else:
-                    beats = sum(1 for s in all_scores if score > s)
-                    percentile = beats / num_other_programs
-                    percentiles.append(percentile)
-
-            # Update prompt. max() keeps a row whose trial count is damaged
-            # from being divided by fewer trials than it has scores.
-            new_total_percentile = sum(percentiles)
-            trials = max(prompt.program_count, len(percentiles))
-            new_fitness = fitness_per_trial(new_total_percentile, trials)
-
-            self.cursor.execute(
-                """
-                UPDATE system_prompts
-                SET total_percentile = ?, fitness = ?
-                WHERE id = ?
-                """,
-                (new_total_percentile, new_fitness, prompt.id),
+            logger.info(
+                f"Recomputing percentiles for {len(prompts)} prompts "
+                f"using {len(all_scores)} total scores"
             )
 
-        self.conn.commit()
-        self._update_best_prompt()
+            # Recompute percentiles for each prompt
+            for prompt in prompts:
+                unique_program_ids = list(dict.fromkeys(prompt.program_ids))
+                duplicate_ids_removed = len(prompt.program_ids) - len(
+                    unique_program_ids
+                )
+
+                # Get scores for this prompt's programs
+                if program_id_to_score is not None:
+                    # Use current scores from main database (matches webUI),
+                    # counting each attributed program_id at most once.
+                    scores_for_prompt = [
+                        program_id_to_score[pid]
+                        for pid in unique_program_ids
+                        if pid in program_id_to_score
+                    ]
+                else:
+                    # Fallback: use stored program_scores
+                    scores_for_prompt = prompt.program_scores
+
+                if not scores_for_prompt:
+                    if program_id_to_score is not None and duplicate_ids_removed > 0:
+                        non_program_trials = max(
+                            0, prompt.program_count - len(prompt.program_ids)
+                        )
+                        repaired_program_count = max(
+                            len(unique_program_ids) + non_program_trials,
+                            prompt.correct_program_count,
+                        )
+                        repaired_fitness = fitness_per_trial(
+                            prompt.total_percentile, repaired_program_count
+                        )
+                        self.cursor.execute(
+                            """
+                            UPDATE system_prompts
+                            SET program_count = ?, fitness = ?, program_ids = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                repaired_program_count,
+                                repaired_fitness,
+                                json.dumps(unique_program_ids),
+                                prompt.id,
+                            ),
+                        )
+                    continue
+
+                # Compute percentile for each score
+                # Use strict "beats" (score > s) to match webUI calculation
+                # Divide by (n-1) to exclude self - best program should beat 100%
+                percentiles = []
+                num_other_programs = len(all_scores) - 1
+                for score in scores_for_prompt:
+                    if num_other_programs <= 0:
+                        percentiles.append(1.0)  # Only program = 100%
+                    else:
+                        beats = sum(1 for s in all_scores if score > s)
+                        percentile = beats / num_other_programs
+                        percentiles.append(percentile)
+
+                new_total_percentile = sum(percentiles)
+
+                if program_id_to_score is not None and duplicate_ids_removed > 0:
+                    # Heal legacy rows that accumulated duplicate program_ids:
+                    # preserve anonymous trials (program_id=None) while dropping
+                    # duplicate attributions from counts and stored scores.
+                    non_program_trials = max(
+                        0, prompt.program_count - len(prompt.program_ids)
+                    )
+                    raw_correct_matches = sum(
+                        1 for pid in prompt.program_ids if pid in program_id_to_score
+                    )
+                    duplicate_correct_removed = raw_correct_matches - len(
+                        scores_for_prompt
+                    )
+                    repaired_correct_count = max(
+                        len(scores_for_prompt),
+                        prompt.correct_program_count - duplicate_correct_removed,
+                    )
+                    repaired_program_count = max(
+                        len(unique_program_ids) + non_program_trials,
+                        repaired_correct_count,
+                    )
+                    repaired_program_scores = (
+                        scores_for_prompt
+                        if len(prompt.program_scores) == raw_correct_matches
+                        else prompt.program_scores
+                    )
+                    trials = max(repaired_program_count, len(percentiles))
+                    new_fitness = fitness_per_trial(new_total_percentile, trials)
+                    self.cursor.execute(
+                        """
+                        UPDATE system_prompts
+                        SET program_count = ?,
+                            correct_program_count = ?,
+                            total_percentile = ?,
+                            fitness = ?,
+                            program_scores = ?,
+                            program_ids = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            repaired_program_count,
+                            repaired_correct_count,
+                            new_total_percentile,
+                            new_fitness,
+                            json.dumps(repaired_program_scores),
+                            json.dumps(unique_program_ids),
+                            prompt.id,
+                        ),
+                    )
+                else:
+                    # Update prompt. max() keeps a row whose trial count is damaged
+                    # from being divided by fewer trials than it has scores.
+                    trials = max(prompt.program_count, len(percentiles))
+                    new_fitness = fitness_per_trial(new_total_percentile, trials)
+
+                    self.cursor.execute(
+                        """
+                        UPDATE system_prompts
+                        SET total_percentile = ?, fitness = ?
+                        WHERE id = ?
+                        """,
+                        (new_total_percentile, new_fitness, prompt.id),
+                    )
+
+            self._update_best_prompt()
         logger.info("Percentile recomputation complete")
 
     def save(self, path: Optional[str] = None) -> None:
