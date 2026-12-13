@@ -913,6 +913,13 @@ class SystemPromptDatabase:
                 logger.warning(f"Prompt {prompt_id} not found for fitness update")
                 return
 
+            if program_id and program_id in prompt.program_ids:
+                logger.debug(
+                    f"Program {program_id} already attributed to prompt "
+                    f"{prompt_id[:8]}...; skipping duplicate fitness update"
+                )
+                return
+
             # Update values - always increment program_count
             old_fitness = prompt.fitness
             new_count = prompt.program_count + 1

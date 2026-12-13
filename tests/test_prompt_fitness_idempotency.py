@@ -184,3 +184,66 @@ class TestAtomicPromptDbWrites:
             assert {p.id for p in db.get_archive()} == {"p0", "p1"}
         finally:
             db.close()
+
+
+class TestIdempotentProgramAttribution:
+    """Replaying update_fitness with the same program_id is a no-op."""
+
+    def test_duplicate_program_id_replay_does_not_double_count_or_flip_best(
+        self, tmp_path: Path
+    ) -> None:
+        cfg = SystemPromptConfig(
+            db_path=str(tmp_path / "rank.sqlite"),
+            min_programs_for_fitness=2,
+        )
+        db = SystemPromptDatabase(cfg)
+        try:
+            db.add(SystemPrompt(id="prompt_dup", prompt_text="p1"))
+            db.add(SystemPrompt(id="prompt_clean", prompt_text="p2"))
+            db.update_fitness("prompt_dup", 0.9, "prog-high", True, program_score=9.0)
+            db.update_fitness("prompt_dup", 0.0, "prog-fail", False, program_score=0.0)
+            db.update_fitness("prompt_clean", 0.55, "prog-m1", True, program_score=5.5)
+            db.update_fitness("prompt_clean", 0.55, "prog-m2", True, program_score=5.5)
+
+            best_before = db.get_best_prompt()
+            assert best_before is not None
+            assert best_before.id == "prompt_clean"
+
+            # Replaying an already-attributed program_id (same or differing payload)
+            # must be a complete no-op.
+            db.update_fitness("prompt_dup", 0.9, "prog-high", True, program_score=9.0)
+            db.update_fitness("prompt_dup", 0.0, "prog-high", False, program_score=0.0)
+            db.update_fitness("prompt_dup", 1.0, "prog-fail", True, program_score=10.0)
+
+            dup = db.get("prompt_dup")
+            assert dup is not None
+            assert dup.program_count == 2
+            assert dup.correct_program_count == 1
+            assert dup.program_ids == ["prog-high", "prog-fail"]
+            assert dup.program_scores == [9.0]
+            assert dup.fitness == pytest.approx(0.45)
+
+            best_after = db.get_best_prompt()
+            assert best_after is not None
+            assert best_after.id == "prompt_clean"
+        finally:
+            db.close()
+
+    def test_none_and_empty_program_ids_still_count_each_trial(self) -> None:
+        db = SystemPromptDatabase(SystemPromptConfig(db_path=None))
+        try:
+            db.add(SystemPrompt(id="p1", prompt_text="p1"))
+            db.update_fitness("p1", 0.8, program_id=None, correct=True, program_score=8.0)
+            db.update_fitness("p1", 0.0, program_id=None, correct=False, program_score=0.0)
+            db.update_fitness("p1", 0.0, program_id="", correct=False, program_score=0.0)
+
+            row = db.get("p1")
+            assert row is not None
+            assert row.program_count == 3
+            assert row.correct_program_count == 1
+            assert row.program_ids == []
+            assert row.program_scores == [8.0]
+            assert row.fitness == pytest.approx(0.8 / 3)
+        finally:
+            db.close()
+
