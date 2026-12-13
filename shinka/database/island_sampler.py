@@ -160,9 +160,10 @@ class ProportionalIslandSampler(IslandSampler):
 
         # Boltzmann distribution: exp(fitness / temperature). It only depends
         # on score differences, so subtract the maximum first: every exponent
-        # is then <= 0 and large scores cannot overflow.
-        scaled = fitness_values / self.temperature
-        exp_values = np.exp(scaled - np.max(scaled))
+        # is then <= 0 and large scores cannot overflow to +inf.
+        with np.errstate(over="ignore"):
+            scaled = (fitness_values - np.max(fitness_values)) / self.temperature
+        exp_values = np.exp(scaled)
         return exp_values / np.sum(exp_values)
 
     def sample_island(self, initialized_islands: List[int]) -> int:

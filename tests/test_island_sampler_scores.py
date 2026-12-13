@@ -10,6 +10,7 @@ import pytest
 
 from shinka.database.island_sampler import (
     IslandSampler,
+    ProportionalIslandSampler,
     WeightedIslandSampler,
     create_island_sampler,
 )
@@ -194,3 +195,15 @@ def test_weighted_scales_before_exponentiation(conn):
     steep = WeightedIslandSampler(conn.cursor(), conn, None, fitness_weight=2000.0)
 
     assert _probabilities(steep, 2) == pytest.approx([0.0, 1.0])
+
+
+def test_proportional_shifts_before_temperature_scaling(conn):
+    _sampler(conn, "proportional", [0.0, 1e308])
+    sampler = ProportionalIslandSampler(conn.cursor(), conn, None, temperature=0.5)
+
+    assert _probabilities(sampler, 2) == pytest.approx([0.0, 1.0])
+
+    conn.execute("DELETE FROM programs")
+    _sampler(conn, "proportional", [-1e308, 1e308])
+
+    assert _probabilities(sampler, 2) == pytest.approx([0.0, 1.0])
