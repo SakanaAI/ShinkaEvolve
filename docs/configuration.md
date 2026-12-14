@@ -11,7 +11,7 @@ Configuration values are resolved in this order (later wins):
 1. Dataclass defaults in code:
    - `shinka/core/config.py` (`EvolutionConfig`)
    - `shinka/database/dbase.py` (`DatabaseConfig`)
-   - `shinka/launch/job_config.py` (`LocalJobConfig`, `SlurmDockerJobConfig`, `SlurmCondaJobConfig`)
+   - `shinka/launch/job_config.py` (`LocalJobConfig`, `LocalContainerJobConfig`, `SlurmDockerJobConfig`, `SlurmCondaJobConfig`)
 2. Hydra preset YAMLs in `shinka/configs/`
 3. Task/cluster/variant overrides from Hydra composition
 4. CLI overrides (`shinka_launch ... key=value`, or `shinka_run --set ...`)
@@ -504,8 +504,10 @@ case on Linux and macOS), because such a name passes nothing on.
 This lowers what a candidate sees by accident; it is not a sandbox. Candidate
 code runs as your user, so it can still read a `.env` file, other credential
 files, and on Linux the environment of the Shinka process under `/proc`. Run
-Shinka in a container or under a separate account when you do not trust the
-models that write the candidates. Also not covered:
+the evaluations in containers
+([`LocalContainerJobConfig`](#local-evaluations-in-a-container-localcontainerjobconfig)),
+or Shinka under a separate account, when you do not trust the models that
+write the candidates. Also not covered:
 
 - A key in a variable of another name. Only the names above are withheld, so
   these stay: a local endpoint's `?api_key_env=VLLM_TOKEN` (use a name ending
@@ -523,6 +525,137 @@ models that write the candidates. Also not covered:
   environment.
 - Slurm jobs. They inherit the environment of the Shinka process, including
   the keys it loaded from `.env`.
+
+### Local evaluations in a container (`LocalContainerJobConfig`)
+
+With `job_type="local_container"`, each local evaluation runs in its own
+Docker or Podman container. The candidate sees only what is mounted for it,
+none of the environment of the Shinka process or of other processes, and no
+network. Everything else works as for `LocalJobConfig`: logs, `time`, the hang
+limit, cancellation and the concurrency limits.
+
+It assumes a Linux host with cgroup v2, which CI tests with rootful Docker
+and rootless Podman, and an image and runtime configuration you trust.
+Docker Desktop and Podman machines on macOS and Windows are not tested.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `runtime` | `str` | required | `"docker"` or `"podman"`. |
+| `image` | `str` | required | Local image with Python, `shinka` and the task's dependencies. It is never pulled: build or pull it first. |
+| `time` | `Optional[str]` | `None` | As for `LocalJobConfig`. The container also ends itself 30 seconds after this limit, should Shinka be unable to remove it. |
+| `memory_mb` | `int` | `2048` | Memory limit, swap included. |
+| `pids_limit` | `int` | `256` | Limit on processes and threads. |
+| `tmpfs_mb` | `int` | `512` | Size of the writable `/tmp`, which is also `HOME`. |
+| `tmp_noexec` | `bool` | `False` | Mount `/tmp` `noexec`. Leave it off for tasks that build and run binaries there (Go, Fortran, Rust). |
+| `shm_mb` | `int` | `64` | Size of `/dev/shm`, which `run_workers > 1` uses. |
+| `allow_network` | `bool` | `False` | Give the container the runtime's default network, for an evaluator that calls a model. The candidate gets it too. |
+| `eval_env_passthrough` | `List[str]` | `[]` | Variables of the Shinka process the container gets, by name. |
+| `ro_mounts` | `Dict[str, str]` | `{}` | Extra host paths mounted read-only, as `{host_path: container_path}`. |
+
+```python
+from shinka.core import EvolutionConfig
+from shinka.launch import LocalContainerJobConfig
+
+evo_config = EvolutionConfig(job_type="local_container")
+job_config = LocalContainerJobConfig(
+    runtime="docker",
+    image="my-task:latest",
+    eval_program_path="examples/circle_packing/evaluate.py",
+    time="00:10:00",
+)
+```
+
+The config can also be built by Hydra (`_target_:
+shinka.launch.LocalContainerJobConfig`). The bundled `shinka_launch` tasks
+evaluate through `shinka/eval_hydra.py`, which reads the run's `.hydra`
+configuration; containers do not get it yet, so Shinka refuses that evaluator.
+`shinka_run` does not offer the container launcher yet either.
+
+What a container gets:
+
+- The evaluator's directory, read-only, as its working directory, so sibling
+  modules and task files load as before. The candidate, read-only.
+  `ro_mounts`, read-only. An empty output directory of its own, which the
+  evaluator sees as its results directory. Nothing else from the host.
+- A read-only root filesystem, no capabilities, `no-new-privileges`, no
+  network, the memory, swap and process limits above, and writable `/tmp` and
+  `/dev/shm`. Podman also mounts `/run` and `/var/tmp` as writable tmpfs, in
+  the container's memory. The image runs by the id Shinka inspected at
+  startup, with its entrypoint replaced by `python`.
+- `HOME=/tmp`, `SHINKA_SKIP_DOTENV=1`, the evaluation settings
+  (`SHINKA_EVAL_VERBOSE`, the `numeric_threads_per_job` caps), empty proxy
+  variables (the runtime would otherwise add its own, which can hold
+  credentials) and the `eval_env_passthrough` variables. Those are passed as
+  `-e NAME`: their values never appear on the command line, which Shinka logs
+  when verbose. They are still visible to the evaluation and to anyone who can
+  run `docker inspect` on the container.
+- Your user and group IDs, so result files belong to you. Rootful Docker and
+  Podman get `--user`; rootless Podman also gets `--userns=keep-id`. Rootless
+  Docker runs as container root, which is your user on the host. On Windows,
+  Docker Desktop's VM is the boundary and no IDs are mapped.
+
+When the evaluation ends, Shinka removes the container and only then copies
+what it wrote into the results directory: regular files and directories, up
+to 10,000 files, 100,000 entries and 1 GiB. Links, pipes and other special
+files are left out and logged, so Shinka never follows a link the candidate
+made. An entry already in the results directory is replaced, except the
+launcher's own logs (`job_log.out`, `job_log.err`).
+
+Shinka stops at startup, and never runs an evaluation outside a container,
+when:
+
+- the runtime is missing or not running, does not use cgroup v2, or does not
+  apply the memory, swap and process limits: a short probe container with
+  those limits must report them from its cgroup (rootless runtimes need the
+  memory and pids controllers delegated);
+- the image is not present locally, or declares a `VOLUME`, which the runtime
+  would mount writable;
+- the evaluator's directory or a `ro_mounts` directory contains `.env`,
+  `.env.*`, `.envrc` or `.git`, a socket or a device, or another mounted
+  filesystem, at any depth. Keep the evaluator in a directory of its own, not
+  at the root of a repository, and not in the run's results directory, which
+  holds every other candidate.
+
+These checks look at this machine's files: the runtime must run on the same
+machine, not through a remote `DOCKER_HOST` or context.
+
+Values in `extra_cmd_args` reach the evaluator literally. A host path among
+them does not exist in the container: mount it with `ro_mounts` and pass the
+container path.
+
+#### Containers left behind
+
+Each container is named `shinka-eval-<run>-<id>` and labelled
+`shinka.run=<run>`. A timeout or a cancellation removes the container, and the
+end of a run removes whatever of its own containers is left. Shinka does not
+remove containers of earlier runs when it starts, because they can belong to
+another run still going on the same machine.
+
+With `time` set, the container's first process ends it 30 seconds after the
+limit. That process refuses to start unless it is first and cannot be traced.
+The candidate cannot stop it: the kernel ignores the signals that would.
+Podman also enforces the deadline itself (`--timeout`).
+
+When Shinka is killed without a chance to clean up (`SIGKILL`, or a `SIGTERM`
+or `SIGHUP` that ends it at once), a container keeps running until its `time`
+deadline, and without `time` until you remove it:
+
+```bash
+docker ps --filter label=shinka.run    # or podman
+docker rm -f $(docker ps -aq --filter label=shinka.run)
+```
+
+The second command also removes the containers of Shinka runs that are still
+going on this machine; add `=<run>` to the label to remove one run's only.
+
+Not covered: a container shares the host's kernel, with the runtime's default
+seccomp profile and no more. The candidate can write its own output, including
+`metrics.json` and `correct.json`, because the evaluator writes them from the
+same process. With `allow_network`, the candidate has the network too. The
+evaluator's directory is mounted whole, with any results directory inside it.
+The output directory is on the host's disk, which the memory limit does not
+cover, and Shinka reads the evaluator's logs and result files whole, as for
+`LocalJobConfig`.
 
 `SlurmDockerJobConfig` adds:
 

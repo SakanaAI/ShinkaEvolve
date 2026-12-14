@@ -64,7 +64,9 @@ from shinka.core.endpoint_failures import (
     probabilities_without,
 )
 from shinka.embed import AsyncEmbeddingClient
-from shinka.launch import JobScheduler, JobConfig, LocalJobConfig
+from shinka.launch import JobScheduler, JobConfig
+from shinka.launch.job_config import LOCAL_JOB_TYPES, is_local_job_config
+from shinka.launch.local_container import OUTPUT_PREFIX as CONTAINER_OUTPUT_PREFIX
 from shinka.edit.async_apply import (
     apply_patch_async,
     get_code_embedding_async,
@@ -1116,7 +1118,7 @@ class ShinkaEvolveRunner:
                 )
             return granted
 
-        if isinstance(self.job_config, LocalJobConfig):
+        if is_local_job_config(self.job_config):
             max_evaluation_jobs = grant(
                 "max_evaluation_jobs",
                 max_evaluation_jobs,
@@ -1143,7 +1145,7 @@ class ShinkaEvolveRunner:
 
     def _configure_local_job_runtime(self, cpu_count: int) -> None:
         """Tune local evaluation subprocess runtime defaults for scaling."""
-        if not isinstance(self.job_config, LocalJobConfig):
+        if not is_local_job_config(self.job_config):
             return
 
         if self.job_config.numeric_threads_per_job is None:
@@ -6623,7 +6625,7 @@ class ShinkaEvolveRunner:
         note_runtime = getattr(self.scheduler, "note_successful_runtime", None)
         if (
             note_runtime is None
-            or getattr(self.scheduler, "job_type", None) != "local"
+            or getattr(self.scheduler, "job_type", None) not in LOCAL_JOB_TYPES
             or getattr(self.job_config, "time", None)
         ):
             return
@@ -7815,7 +7817,13 @@ class ShinkaEvolveRunner:
         previous = staging_dir / "previous"
         try:
             if has_matching_artifacts:
-                shutil.copytree(source_dir, replacement)
+                # Not the raw output of an evaluation container: what it
+                # wrote that is safe to read is in the results directory.
+                shutil.copytree(
+                    source_dir,
+                    replacement,
+                    ignore=shutil.ignore_patterns(f"{CONTAINER_OUTPUT_PREFIX}*"),
+                )
             else:
                 replacement.mkdir()
                 (replacement / source_file.name).write_text(program.code, encoding="utf-8")

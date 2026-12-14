@@ -53,3 +53,57 @@ jobs:
         with:
           name: coverage-xml
           path: coverage.xml
+
+  container-launcher:
+    # Separate from the checks above, so a runner image change in Docker or
+    # Podman cannot fail them.
+    name: Container launcher (${{ matrix.runtime }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: ["docker", "podman"]
+    env:
+      UV_PYTHON: "3.11"
+      SHINKA_CONTAINER_LIVE_RUNTIME: ${{ matrix.runtime }}
+      SHINKA_CONTAINER_LIVE_IMAGE: docker.io/library/python:3.12-slim
+      SHINKA_CONTAINER_LIVE_TASK_IMAGE: localhost/shinka-task:ci
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Podman's init helper
+        if: matrix.runtime == 'podman'
+        run: |
+          if ! command -v catatonit && [ ! -x /usr/libexec/podman/catatonit ]; then
+            sudo apt-get install -y --no-install-recommends catatonit \
+              || { sudo apt-get update && sudo apt-get install -y --no-install-recommends catatonit; }
+          fi
+          podman info --format 'cgroups {{.Host.CgroupsVersion}} {{.Host.CgroupControllers}}, rootless {{.Host.Security.Rootless}}'
+
+      # Before the project is installed, so the build context holds no .venv.
+      - name: Pull the base image and build an image with shinka
+        run: |
+          ${{ matrix.runtime }} pull "$SHINKA_CONTAINER_LIVE_IMAGE"
+          printf '%s\n' \
+            "FROM $SHINKA_CONTAINER_LIVE_IMAGE" \
+            "COPY pyproject.toml README.md LICENSE /src/" \
+            "COPY shinka /src/shinka" \
+            "RUN pip install --no-cache-dir /src" > "$RUNNER_TEMP/Containerfile"
+          ${{ matrix.runtime }} build -t "$SHINKA_CONTAINER_LIVE_TASK_IMAGE" -f "$RUNNER_TEMP/Containerfile" .
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install project
+        run: uv sync --locked --dev
+
+      - name: Live container launcher tests
+        run: uv run pytest -q -rA -s tests/test_local_container_live.py

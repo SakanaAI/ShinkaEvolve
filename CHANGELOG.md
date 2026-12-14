@@ -6,6 +6,17 @@ All notable changes to `shinka-evolve` are documented in this file.
 
 ### Added
 
+- Add `LocalContainerJobConfig` and `job_type="local_container"` (#259): each
+  local evaluation runs in its own Docker or Podman container, with a
+  read-only root filesystem, no network unless `allow_network` is set, memory
+  and process limits, and only the evaluator's directory, the candidate and
+  `ro_mounts` mounted, read-only. The container writes to its own output
+  directory; regular files from it reach the results directory after the
+  container is gone. `runtime` and `image` are required; the image is never
+  pulled, and Shinka stops at startup rather than run an evaluation outside a
+  container. Use it from Python; `shinka_run` and the `eval_hydra.py` tasks of
+  `shinka_launch` do not support it yet. See "Local evaluations in a
+  container" in `docs/configuration.md`.
 - Add Gemini 4 Neon (`gemini-4-neon`) and Carbon (`gemini-4-carbon`) as
   opt-in models with bundled pricing and Gemini thinking-level support.
 - Honor `DatabaseConfig.db_path` as the run database's file name inside
