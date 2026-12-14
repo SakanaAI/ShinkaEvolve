@@ -663,7 +663,40 @@ def test_mount_points_are_read_with_their_escapes(tmp_path: Path) -> None:
         "/",
         "/home/me/task data/in",
     ]
-    assert local_container._mount_points(str(tmp_path / "absent")) == []
+
+
+def test_mount_points_keep_whitespace_the_kernel_does_not_escape(
+    tmp_path: Path,
+) -> None:
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_bytes(
+        "35 22 8:1 /srv/x /home/me/task dir/in rw - ext4 /dev/sda1 rw\n".encode()
+    )
+
+    assert local_container._mount_points(str(mountinfo)) == ["/home/me/task dir/in"]
+
+
+def test_mount_points_keep_ascii_whitespace_the_kernel_does_not_escape(
+    tmp_path: Path,
+) -> None:
+    # The kernel escapes space, tab, newline and backslash, nothing else.
+    point = "/home/me/a\x0bb\x0cc/in"
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_bytes(
+        f"35 22 8:1 /srv/x {point} rw - ext4 /dev/sda1 rw\n".encode("utf-8")
+    )
+
+    assert local_container._mount_points(str(mountinfo)) == [point]
+
+
+def test_an_unreadable_mount_table_fails_closed_where_one_is_required(
+    tmp_path: Path,
+) -> None:
+    absent = str(tmp_path / "absent")
+
+    with pytest.raises(ValueError, match="mounts inside"):
+        local_container._mount_points(absent, required=True)
+    assert local_container._mount_points(absent, required=False) == []
 
 
 def test_evaluator_directory_spanning_filesystems_is_refused(
@@ -1402,11 +1435,22 @@ def test_best_solution_export_leaves_raw_container_output_out(
     leftover.mkdir()
     (leftover / "raw").write_text("raw", encoding="utf-8")
     program = SimpleNamespace(generation=3, code="x = 1\n")
+    # What an evaluator writes keeps its name, whatever it is: a file at the
+    # top, and a directory deeper down.
+    (gen_dir / f"{local_container.OUTPUT_PREFIX}notes.txt").write_text(
+        "kept", encoding="utf-8"
+    )
+    nested = gen_dir / "results" / f"{local_container.OUTPUT_PREFIX}plots"
+    nested.mkdir()
+    (nested / "a.png").write_bytes(b"png")
 
     runner._export_best_solution(program, [], tmp_path / "best")
 
-    assert (tmp_path / "best" / "results" / "metrics.json").exists()
-    assert not list((tmp_path / "best").glob(f"{local_container.OUTPUT_PREFIX}*"))
+    best = tmp_path / "best"
+    assert (best / "results" / "metrics.json").exists()
+    assert not (best / leftover.name).exists()
+    assert (best / f"{local_container.OUTPUT_PREFIX}notes.txt").exists()
+    assert (best / "results" / nested.name / "a.png").exists()
 
 
 # --- Scheduler dispatch -------------------------------------------------------

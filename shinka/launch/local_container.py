@@ -35,11 +35,12 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
 from uuid import uuid4
 
 from shinka.env import SKIP_DOTENV_ENV
@@ -264,21 +265,35 @@ def find_unsafe_entries(directory: Path) -> List[str]:
     return found
 
 
-def _mount_points(mountinfo: str = "/proc/self/mountinfo") -> List[str]:
-    """Where filesystems are mounted, on Linux; bind mounts included."""
+def _mount_points(
+    mountinfo: str = "/proc/self/mountinfo",
+    required: bool = sys.platform.startswith("linux"),
+) -> List[str]:
+    """Where filesystems are mounted, bind mounts included.
+
+    Required on Linux: without it a nested mount would go unseen, so an
+    unreadable table is an error. Elsewhere there is none to read.
+    """
     try:
-        with open(mountinfo, encoding="utf-8", errors="replace") as info:
-            lines = info.read().splitlines()
-    except OSError:
+        with open(mountinfo, "rb") as info:
+            table = info.read()
+    except OSError as e:
+        if required:
+            raise ValueError(
+                f"Cannot read {mountinfo} to check for mounts inside the "
+                f"directories mounted into evaluation containers: {e}"
+            ) from None
         return []
     points = []
-    for line in lines:
-        fields = line.split()
+    # Bytes, split on newline and ASCII space only: the kernel escapes those
+    # in paths (\012, \040), but not other whitespace a path may hold.
+    for line in table.split(b"\n"):
+        fields = line.split(b" ")
         if len(fields) > 4:
-            # Spaces and the like are octal escapes, such as \040.
-            points.append(
-                re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4])
+            point = re.sub(
+                rb"\\([0-7]{3})", lambda m: bytes([int(m.group(1), 8)]), fields[4]
             )
+            points.append(os.fsdecode(point))
     return points
 
 
@@ -765,7 +780,7 @@ class _Collection:
 
 def _clear(destination: Path) -> None:
     """Remove a stale entry of the results directory, never following links."""
-    if destination.is_dir() and not destination.is_symlink():
+    if stat.S_ISDIR(os.lstat(destination).st_mode):
         shutil.rmtree(destination)
     else:
         destination.unlink()
@@ -930,6 +945,29 @@ def finish_evaluation(
     finally:
         # Deleting the directory also cuts off a container that is still running.
         _remove_output_dir(evaluation.output_dir, gone)
+
+
+def raw_container_output(
+    generation_dir: Path,
+) -> Callable[[str, List[str]], List[str]]:
+    """A `copytree` ignore that leaves out raw container output directories.
+
+    Only directories at the top of the generation directory, where the
+    launcher puts them; anything an evaluator wrote is copied as before.
+    """
+    root = os.path.realpath(generation_dir)
+
+    def ignore(directory: str, names: List[str]) -> List[str]:
+        if os.path.realpath(directory) != root:
+            return []
+        return [
+            name
+            for name in names
+            if name.startswith(OUTPUT_PREFIX)
+            and stat.S_ISDIR(os.lstat(os.path.join(directory, name)).st_mode)
+        ]
+
+    return ignore
 
 
 def discard_evaluation(evaluation: ContainerEvaluation) -> None:

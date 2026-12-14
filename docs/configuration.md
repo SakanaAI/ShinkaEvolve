@@ -598,8 +598,11 @@ When the evaluation ends, Shinka removes the container and only then copies
 what it wrote into the results directory: regular files and directories, up
 to 10,000 files, 100,000 entries and 1 GiB. Links, pipes and other special
 files are left out and logged, so Shinka never follows a link the candidate
-made. An entry already in the results directory is replaced, except the
-launcher's own logs (`job_log.out`, `job_log.err`).
+made. A file of the same name already in the results directory is replaced,
+except the launcher's own logs (`job_log.out`, `job_log.err`); a directory of
+the same name is merged, so files the new output lacks stay. `metrics.json`
+and `correct.json` are removed before each evaluation starts, so an earlier
+verdict never passes for the new one.
 
 Shinka stops at startup, and never runs an evaluation outside a container,
 when:
@@ -607,14 +610,17 @@ when:
 - the runtime is missing or not running, does not use cgroup v2, or does not
   apply the memory, swap and process limits: a short probe container with
   those limits must report them from its cgroup (rootless runtimes need the
-  memory and pids controllers delegated);
+  memory and pids controllers delegated). A host without swap passes without
+  a swap limit, which has nothing to limit there;
 - the image is not present locally, or declares a `VOLUME`, which the runtime
   would mount writable;
-- the evaluator's directory or a `ro_mounts` directory contains `.env`,
-  `.env.*`, `.envrc` or `.git`, a socket or a device, or another mounted
-  filesystem, at any depth. Keep the evaluator in a directory of its own, not
-  at the root of a repository, and not in the run's results directory, which
-  holds every other candidate.
+- the evaluator's directory or a `ro_mounts` directory contains, at any depth,
+  an entry named `.env`, `.env.<anything>`, `.envrc` or `.git`, a socket, pipe
+  or device, or another mount (on Linux, read from `/proc/self/mountinfo`;
+  Shinka stops if it cannot read it). Other files are mounted as they are, so
+  keep credentials out of these directories whatever their names. Keep the
+  evaluator in a directory of its own, not at the root of a repository, and
+  not in the run's results directory, which holds every other candidate.
 
 These checks look at this machine's files: the runtime must run on the same
 machine, not through a remote `DOCKER_HOST` or context.

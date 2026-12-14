@@ -247,9 +247,11 @@ class LocalContainerJobConfig(JobConfig):
 
     The image must hold `shinka` and the task's dependencies; it is never
     pulled. The container sees the evaluator's directory, the candidate and
-    `ro_mounts` read-only, and can write only the results directory, `/tmp`
-    and `/dev/shm`. It has no network unless `allow_network` is set, and only
-    the environment variables the launcher sets plus `eval_env_passthrough`.
+    `ro_mounts` read-only. Its writable mounts are an output directory of its
+    own, `/tmp` and `/dev/shm` (Podman adds tmpfs at `/run` and `/var/tmp`).
+    It has no network unless `allow_network` is set. Of the Shinka process's
+    environment it gets only `eval_env_passthrough`; the launcher sets a few
+    variables of its own, and the trusted image may define others.
     """
 
     runtime: str  # "docker" or "podman"

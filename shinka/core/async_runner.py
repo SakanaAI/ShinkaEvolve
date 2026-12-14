@@ -66,7 +66,7 @@ from shinka.core.endpoint_failures import (
 from shinka.embed import AsyncEmbeddingClient
 from shinka.launch import JobScheduler, JobConfig
 from shinka.launch.job_config import LOCAL_JOB_TYPES, is_local_job_config
-from shinka.launch.local_container import OUTPUT_PREFIX as CONTAINER_OUTPUT_PREFIX
+from shinka.launch.local_container import raw_container_output
 from shinka.edit.async_apply import (
     apply_patch_async,
     get_code_embedding_async,
@@ -7820,9 +7820,7 @@ class ShinkaEvolveRunner:
                 # Not the raw output of an evaluation container: what it
                 # wrote that is safe to read is in the results directory.
                 shutil.copytree(
-                    source_dir,
-                    replacement,
-                    ignore=shutil.ignore_patterns(f"{CONTAINER_OUTPUT_PREFIX}*"),
+                    source_dir, replacement, ignore=raw_container_output(source_dir)
                 )
             else:
                 replacement.mkdir()
