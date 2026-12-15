@@ -192,6 +192,7 @@ class ContainerEvaluation:
     name: str
     output_dir: Path
     results_dir: Path
+    staging_dir: Optional[Path] = None
 
 
 def _host_identity() -> Optional[Tuple[int, int]]:
@@ -572,11 +573,21 @@ def new_evaluation(run_id: str, results_dir: str) -> ContainerEvaluation:
     for name in ("metrics.json", "correct.json"):
         if os.path.lexists(results / name):
             _clear(results / name)
-    output = tempfile.mkdtemp(prefix=OUTPUT_PREFIX, dir=results.parent)
+    # Keep an unmounted 0700 parent around the mounted output directory so the
+    # candidate (running as the launching user) cannot relax traversal modes on
+    # the host staging root or expose files it chmods (e.g. S_ISUID) to peers.
+    staging = Path(tempfile.mkdtemp(prefix=OUTPUT_PREFIX, dir=results.parent))
+    output = staging / "out"
+    try:
+        output.mkdir(mode=0o700)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
     return ContainerEvaluation(
         name=f"shinka-eval-{run_id}-{uuid4().hex[:12]}",
-        output_dir=Path(output),
+        output_dir=output,
         results_dir=results,
+        staging_dir=staging,
     )
 
 
@@ -944,7 +955,7 @@ def finish_evaluation(
             )
     finally:
         # Deleting the directory also cuts off a container that is still running.
-        _remove_output_dir(evaluation.output_dir, gone)
+        _remove_output_dir(evaluation.staging_dir or evaluation.output_dir, gone)
 
 
 def raw_container_output(
@@ -972,4 +983,6 @@ def raw_container_output(
 
 def discard_evaluation(evaluation: ContainerEvaluation) -> None:
     """Delete the output directory of an evaluation that never launched."""
-    _remove_output_dir(evaluation.output_dir, container_gone=True)
+    _remove_output_dir(
+        evaluation.staging_dir or evaluation.output_dir, container_gone=True
+    )

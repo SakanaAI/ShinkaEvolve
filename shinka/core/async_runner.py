@@ -65,7 +65,11 @@ from shinka.core.endpoint_failures import (
 )
 from shinka.embed import AsyncEmbeddingClient
 from shinka.launch import JobScheduler, JobConfig
-from shinka.launch.job_config import LOCAL_JOB_TYPES, is_local_job_config
+from shinka.launch.job_config import (
+    LOCAL_JOB_TYPES,
+    LocalContainerJobConfig,
+    is_local_job_config,
+)
 from shinka.launch.local_container import raw_container_output
 from shinka.edit.async_apply import (
     apply_patch_async,
@@ -449,7 +453,15 @@ class ShinkaEvolveRunner:
 
         # Handle evaluate_str: write to file and update config path
         if evaluate_str is not None:
-            evaluate_path = Path(self.results_dir) / "evaluate.py"
+            if isinstance(self.job_config, LocalContainerJobConfig):
+                # Containers mount evaluator.parent read-only: keep it separate
+                # from results_dir so candidates cannot see the run database,
+                # logs, or other generations.
+                eval_dir = Path(self.results_dir) / "_evaluator"
+                eval_dir.mkdir(parents=True, exist_ok=True)
+                evaluate_path = eval_dir / "evaluate.py"
+            else:
+                evaluate_path = Path(self.results_dir) / "evaluate.py"
             evaluate_path.write_text(evaluate_str, encoding="utf-8")
             self.job_config.eval_program_path = str(evaluate_path)
             if self.verbose:

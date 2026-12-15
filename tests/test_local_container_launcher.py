@@ -879,9 +879,14 @@ def test_container_writes_to_an_output_directory_of_its_own(
     assert first.name != second.name
     assert first.output_dir != second.output_dir
     for container in (first, second):
+        assert container.staging_dir is not None
+        assert container.staging_dir.parent == Path(results).resolve().parent
+        assert container.output_dir == container.staging_dir / "out"
         assert container.output_dir.is_dir()
         assert list(container.output_dir.iterdir()) == []
-        assert container.output_dir.parent == Path(results).resolve().parent
+        if os.name == "posix":
+            assert stat.S_IMODE(container.staging_dir.stat().st_mode) == 0o700
+            assert stat.S_IMODE(container.output_dir.stat().st_mode) == 0o700
         assert container.results_dir == Path(results).resolve()
 
 
@@ -1596,6 +1601,7 @@ def test_finish_hook_collects_into_the_results_and_forgets_the_container(
         '{"combined_score": 2}'
     )
     assert not Path(output).exists()
+    assert _output_dirs(tmp_path) == []
     assert scheduler._live_containers == {}
 
 
@@ -1949,3 +1955,41 @@ def test_resumed_container_run_restores_its_hang_limit(tmp_path: Path) -> None:
     asyncio.run(runner._restore_hang_limit_from_history())
 
     assert noted == [120.0]
+
+
+def test_evaluate_str_uses_isolated_subdirectory_for_containers(
+    tmp_path: Path, fake_runtime: FakeRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shinka.core.async_runner as async_runner
+    from shinka.core import EvolutionConfig
+    from shinka.database import DatabaseConfig
+
+    monkeypatch.setattr(
+        async_runner, "_validate_evo_config_model_env_access", lambda cfg: None
+    )
+    monkeypatch.setattr(async_runner, "AsyncLLMClient", lambda **kwargs: object())
+    results_dir = tmp_path / "run_out"
+    evo_config = EvolutionConfig(
+        job_type="local_container",
+        results_dir=str(results_dir),
+        embedding_model=None,
+    )
+    job_config = LocalContainerJobConfig(runtime="docker", image=IMAGE)
+
+    runner = ShinkaEvolveRunner(
+        evo_config=evo_config,
+        job_config=job_config,
+        db_config=DatabaseConfig(),
+        evaluate_str="print('ok')\n",
+        init_program_str="x = 1\n",
+        verbose=False,
+    )
+    try:
+        eval_path = Path(runner.job_config.eval_program_path or "").resolve()
+        assert eval_path == (results_dir / "_evaluator" / "evaluate.py").resolve()
+        assert runner.scheduler._container is not None
+        assert runner.scheduler._container.evaluator_dir == eval_path.parent
+        assert runner.scheduler._container.evaluator_dir != results_dir.resolve()
+        assert sorted(p.name for p in eval_path.parent.iterdir()) == ["evaluate.py"]
+    finally:
+        runner.scheduler.shutdown()
