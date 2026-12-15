@@ -7,7 +7,7 @@ import threading
 import os
 import signal
 from pathlib import Path
-from typing import Optional, Tuple, TextIO, Dict, Mapping
+from typing import Callable, Optional, Tuple, TextIO, Dict, Mapping
 from shinka.utils import load_results, parse_time_to_seconds
 import logging
 
@@ -41,6 +41,8 @@ class ProcessWithLogging:
         *,
         process_group_id: Optional[int] = None,
         launched_at: Optional[float] = None,
+        on_kill: Optional[Callable[[], None]] = None,
+        on_finish: Optional[Callable[[], None]] = None,
     ):
         self.process = process
         self.log_files = log_files
@@ -49,6 +51,14 @@ class ProcessWithLogging:
         self.launched_at = time.monotonic() if launched_at is None else launched_at
         self._exit_observed_at: Optional[float] = None
         self.was_killed = False
+        self._kill_attempted = False
+        # Hooks for a container client, never run from a signal handler.
+        # on_kill runs after a kill has reaped the process: killing the client
+        # leaves its container running. on_finish runs once, when the logs of
+        # an exited process are closed, before anyone reads its results.
+        self._on_kill = on_kill
+        self._on_finish = on_finish
+        self._finish_lock = threading.Lock()
 
     def __getattr__(self, name):
         """Delegate attribute access to the wrapped process."""
@@ -66,8 +76,10 @@ class ProcessWithLogging:
         """Kill the evaluator's isolated group when available and reap the root."""
         self.was_killed = True
         _kill_and_reap(self.process, self._process_group_id)
+        self._kill_attempted = True
         if self.process.returncode is not None:
             _LIVE_PROCESSES.discard(self)
+        _run_hook(self._on_kill, self.process.pid)
 
     def kill_group(self) -> bool:
         """Kill a running evaluator together with its descendants.
@@ -129,6 +141,22 @@ class ProcessWithLogging:
                 file_handle.close()
             except Exception as e:
                 logger.error(f"Error closing log file: {e}")
+
+        if self.process.returncode is not None or self._kill_attempted:
+            # Held while the hook runs: a second caller, about to read the
+            # results, waits until they are in place.
+            with self._finish_lock:
+                on_finish, self._on_finish = self._on_finish, None
+                _run_hook(on_finish, self.process.pid)
+
+
+def _run_hook(hook: Optional[Callable[[], None]], pid: int) -> None:
+    if hook is None:
+        return
+    try:
+        hook()
+    except Exception as e:
+        logger.warning("Cleanup after evaluator %s failed: %s", pid, e)
 
 
 def _has_exited_unreaped(pid: int) -> bool:
@@ -250,6 +278,8 @@ def submit(
     *,
     timeout: Optional[str] = None,
     base_env: Optional[Mapping[str, str]] = None,
+    on_kill: Optional[Callable[[], None]] = None,
+    on_finish: Optional[Callable[[], None]] = None,
 ):
     """
     Submits a command for local execution with real-time logging.
@@ -264,6 +294,10 @@ def submit(
         timeout: Accepted for callers that monitor with a timeout. Every
             evaluator leads its own process group, with or without one, so a
             timeout or cancellation can take its descendants down with it.
+        on_kill: Called after the process is killed and reaped, never from a
+            signal handler.
+        on_finish: Called once the process has exited and its logs are
+            closed, before its results are read.
 
     Returns:
         ProcessWithLogging: Wrapper containing the Popen object and logging.
@@ -305,9 +339,21 @@ def submit(
             start_new_session=start_new_session,
         )
         group_id = process.pid if start_new_session else None
-        threads = _start_log_threads(process, files, verbose, group_id)
+        try:
+            threads = _start_log_threads(process, files, verbose, group_id)
+        except BaseException:
+            # The process was killed and reaped: clean up as after any kill.
+            _run_hook(on_kill, process.pid)
+            _run_hook(on_finish, process.pid)
+            raise
         wrapped_process = ProcessWithLogging(
-            process, files, threads, process_group_id=group_id, launched_at=launched_at
+            process,
+            files,
+            threads,
+            process_group_id=group_id,
+            launched_at=launched_at,
+            on_kill=on_kill,
+            on_finish=on_finish,
         )
         cleanup.pop_all()
     _LIVE_PROCESSES.add(wrapped_process)

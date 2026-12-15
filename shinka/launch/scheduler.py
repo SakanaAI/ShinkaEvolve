@@ -1,3 +1,4 @@
+import functools
 import logging
 import os
 import subprocess
@@ -6,16 +7,19 @@ import time
 import asyncio
 import shlex
 import sys
-from typing import Optional, Dict, Any, Tuple, Union, List
+from typing import Callable, Optional, Dict, Any, Tuple, Union, List
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 from .local import submit as submit_local, monitor as monitor_local
 from .local import monitor_evaluation as monitor_local_evaluation
 from .local import ProcessWithLogging
+from . import local_container
 from .eval_env import evaluation_env, unset_passthrough, withheld_variables
 from .fatal_signals import kill_evaluators_on_fatal_signals
 from .job_config import (
+    LOCAL_JOB_TYPES,
     JobConfig,
+    LocalContainerJobConfig,
     LocalJobConfig,
     SlurmCondaJobConfig,
     SlurmDockerJobConfig,
@@ -72,6 +76,7 @@ class JobScheduler:
         job_type: str,
         config: Union[
             LocalJobConfig,
+            LocalContainerJobConfig,
             SlurmDockerJobConfig,
             SlurmCondaJobConfig,
         ],
@@ -81,17 +86,36 @@ class JobScheduler:
         self.job_type = job_type
         self.config = config
         self.verbose = verbose
+        # Labels this scheduler's evaluation containers, for `shutdown`.
+        self.run_id = uuid4().hex[:12]
+        self._container: Optional[local_container.ContainerSetup] = None
         self.executor = ThreadPoolExecutor(max_workers=max_workers)
         self._slurm_queue = SlurmQueuePoller()
         self._state_lock = threading.Lock()
         self._runtimes = LongestRuntimes()
         # Evaluations `run` is blocked on, so that `shutdown` can release it.
         self._seed_jobs: List[Union[str, ProcessWithLogging]] = []
+        # Containers this scheduler launched and has not finished with, by
+        # name, with their client once it runs: `shutdown` removes them all.
+        self._live_containers: Dict[str, Optional[ProcessWithLogging]] = {}
         self._closed = False
         if self.job_type == "slurm_env":
             self.job_type = "slurm_conda"
 
-        if self.job_type == "local":
+        if isinstance(config, LocalContainerJobConfig) != (
+            self.job_type == "local_container"
+        ):
+            # Either way round, the evaluations would run without a container.
+            raise ValueError(
+                "job_type 'local_container' and LocalContainerJobConfig go "
+                f"together; got job_type {job_type!r} with {type(config).__name__}"
+            )
+        if self.job_type in LOCAL_JOB_TYPES:
+            if isinstance(config, LocalContainerJobConfig):
+                # Fails here, before anything runs, if no container can.
+                self._container = local_container.prepare_container_setup(
+                    config, self._control_env()
+                )
             self.monitor = monitor_local
             # Hooked now and again before each evaluation: an application may
             # add and remove a handler of its own, which leaves the default.
@@ -101,11 +125,109 @@ class JobScheduler:
             self.monitor = monitor_slurm
         else:
             raise ValueError(
-                f"Unknown job type: {job_type}. "
-                f"Must be 'local', 'slurm_docker', 'slurm_conda', or 'slurm_env'"
+                f"Unknown job type: {job_type}. Must be 'local', "
+                "'local_container', 'slurm_docker', 'slurm_conda', or 'slurm_env'"
             )
 
-    def _build_command(self, exec_fname_t: str, results_dir_t: str) -> List[str]:
+    def _control_env(self) -> Dict[str, str]:
+        """Environment of `docker`/`podman` commands other than `run`."""
+        return evaluation_env(os.environ, ())
+
+    def _new_container_evaluation(
+        self, results_dir_t: str
+    ) -> Optional[local_container.ContainerEvaluation]:
+        """Register a container before its launch, so `shutdown` sees it."""
+        if self._container is None:
+            return None
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError(
+                    "JobScheduler is shut down and runs no more evaluations"
+                )
+            evaluation = local_container.new_evaluation(self.run_id, results_dir_t)
+            self._live_containers[evaluation.name] = None
+        return evaluation
+
+    def _track_container(
+        self,
+        evaluation: Optional[local_container.ContainerEvaluation],
+        process: ProcessWithLogging,
+    ) -> None:
+        """Note a launched container's client; cancel it if shutdown came first."""
+        if evaluation is None:
+            return
+        with self._state_lock:
+            if evaluation.name in self._live_containers:
+                self._live_containers[evaluation.name] = process
+            closed = self._closed
+        if closed:
+            self._cancel_job(process)
+
+    def _forget_container(
+        self, evaluation: local_container.ContainerEvaluation
+    ) -> bool:
+        sentinel = object()
+        with self._state_lock:
+            return self._live_containers.pop(evaluation.name, sentinel) is not sentinel
+
+    def _discard_container(
+        self, evaluation: Optional[local_container.ContainerEvaluation]
+    ) -> None:
+        """Clean up after an evaluation whose launch failed."""
+        if evaluation is None:
+            return
+        # If `_finish_container` already ran (e.g. submit_local failed after
+        # Popen) and popped this entry, do not re-run cleanup with
+        # container_gone=True.
+        if self._forget_container(evaluation):
+            local_container.discard_evaluation(evaluation)
+
+    def _finish_container(
+        self, evaluation: local_container.ContainerEvaluation, env: Dict[str, str]
+    ) -> None:
+        assert self._container is not None
+        try:
+            local_container.finish_evaluation(
+                self._container.executable, evaluation, env
+            )
+        finally:
+            self._forget_container(evaluation)
+
+    def _container_hooks(
+        self, evaluation: Optional[local_container.ContainerEvaluation]
+    ) -> Dict[str, Optional[Callable[[], None]]]:
+        """Remove the container after a kill; collect its output at the end."""
+        setup = self._container
+        if setup is None or evaluation is None:
+            return {"on_kill": None, "on_finish": None}
+        env = self._control_env()
+        return {
+            "on_kill": functools.partial(
+                local_container.remove_container, setup.executable, evaluation.name, env
+            ),
+            "on_finish": functools.partial(self._finish_container, evaluation, env),
+        }
+
+    def _build_command(
+        self,
+        exec_fname_t: str,
+        results_dir_t: str,
+        container: Optional[local_container.ContainerEvaluation] = None,
+    ) -> List[str]:
+        if self._container is not None:
+            if container is None or not isinstance(
+                self.config, LocalContainerJobConfig
+            ):
+                raise ValueError("A container evaluation needs its container")
+            return local_container.build_container_command(
+                self.config,
+                self._container,
+                container,
+                run_id=self.run_id,
+                program=exec_fname_t,
+                eval_env=self._build_eval_env(),
+            )
+
         python_executable = "python"
         if self.job_type == "local" and isinstance(self.config, LocalJobConfig):
             if not (
@@ -173,14 +295,23 @@ class JobScheduler:
         return env
 
     def _build_local_env_overrides(self) -> Optional[Dict[str, str]]:
-        """Build environment overrides for local evaluation subprocesses."""
+        """Build environment overrides for local evaluation subprocesses.
+
+        A container's evaluation settings are on its command line instead.
+        """
         if self.job_type != "local" or not isinstance(self.config, LocalJobConfig):
             return None
         return self._build_eval_env()
 
     def _build_local_base_env(self) -> Dict[str, str]:
-        """This process's environment without provider credentials."""
-        assert isinstance(self.config, LocalJobConfig)
+        """This process's environment without provider credentials.
+
+        For a container, the `docker`/`podman` client's environment: it keeps
+        what the client needs (`DOCKER_HOST`, `XDG_RUNTIME_DIR`) and holds the
+        passthrough values that `-e NAME` hands to the container.
+        """
+        if not isinstance(self.config, (LocalJobConfig, LocalContainerJobConfig)):
+            raise TypeError(f"Not a local job config: {type(self.config).__name__}")
         return evaluation_env(os.environ, self.config.eval_env_passthrough)
 
     def _log_withheld_variables(self) -> None:
@@ -188,7 +319,7 @@ class JobScheduler:
 
         Also warns about passthrough names that pass nothing on.
         """
-        if not isinstance(self.config, LocalJobConfig):
+        if not isinstance(self.config, (LocalJobConfig, LocalContainerJobConfig)):
             return
         withheld = withheld_variables(os.environ, self.config.eval_env_passthrough)
         if withheld:
@@ -227,26 +358,35 @@ class JobScheduler:
         if self._closed:
             raise RuntimeError("JobScheduler is shut down and runs no more evaluations")
         job_id: Union[str, ProcessWithLogging]
-        cmd = self._build_command(exec_fname_t, results_dir_t)
+        container = self._new_container_evaluation(results_dir_t)
         start_time = time.time()
         timeout = None
         job_name = f"shinka-seed-{uuid4().hex}"
+        try:
+            cmd = self._build_command(exec_fname_t, results_dir_t, container)
+            if self.job_type in LOCAL_JOB_TYPES:
+                assert isinstance(self.config, (LocalJobConfig, LocalContainerJobConfig))
+                timeout = self.config.time or None
+                if timeout is not None:
+                    # Reject an invalid timeout before starting the subprocess.
+                    parse_time_to_seconds(timeout)
+                kill_evaluators_on_fatal_signals()
+                job_id = submit_local(
+                    results_dir_t,
+                    cmd,
+                    verbose=self.verbose,
+                    env_overrides=self._build_local_env_overrides(),
+                    timeout=timeout,
+                    base_env=self._build_local_base_env(),
+                    **self._container_hooks(container),
+                )
+        except BaseException:
+            self._discard_container(container)
+            raise
 
-        if self.job_type == "local":
-            assert isinstance(self.config, LocalJobConfig)
-            timeout = self.config.time or None
-            if timeout is not None:
-                # Reject an invalid timeout before starting the subprocess.
-                parse_time_to_seconds(timeout)
-            kill_evaluators_on_fatal_signals()
-            job_id = submit_local(
-                results_dir_t,
-                cmd,
-                verbose=self.verbose,
-                env_overrides=self._build_local_env_overrides(),
-                timeout=timeout,
-                base_env=self._build_local_base_env(),
-            )
+        if self.job_type in LOCAL_JOB_TYPES:
+            if isinstance(job_id, ProcessWithLogging):
+                self._track_container(container, job_id)
         elif self.job_type == "slurm_docker":
             assert isinstance(self.config, SlurmDockerJobConfig)
             job_id = submit_slurm_docker(
@@ -316,7 +456,7 @@ class JobScheduler:
         # Ensure results is not None
         if results is None:
             results = {"correct": {"correct": False}, "metrics": {}}
-        if self.job_type == "local" and reports_correct(results):
+        if self.job_type in LOCAL_JOB_TYPES and reports_correct(results):
             self._runtimes.note_successful(rtime)
 
         return results, rtime
@@ -325,17 +465,26 @@ class JobScheduler:
         self, exec_fname_t: str, results_dir_t: str
     ) -> Union[str, ProcessWithLogging]:
         """Submit a job asynchronously and return the job ID or process."""
-        cmd = self._build_command(exec_fname_t, results_dir_t)
-        if self.job_type == "local":
-            assert isinstance(self.config, LocalJobConfig)
-            kill_evaluators_on_fatal_signals()
-            return submit_local(
-                results_dir_t,
-                cmd,
-                verbose=self.verbose,
-                env_overrides=self._build_local_env_overrides(),
-                base_env=self._build_local_base_env(),
-            )
+        # Raises once shut down: a container launched after its sweep would stay.
+        container = self._new_container_evaluation(results_dir_t)
+        try:
+            cmd = self._build_command(exec_fname_t, results_dir_t, container)
+            if self.job_type in LOCAL_JOB_TYPES:
+                kill_evaluators_on_fatal_signals()
+                process = submit_local(
+                    results_dir_t,
+                    cmd,
+                    verbose=self.verbose,
+                    env_overrides=self._build_local_env_overrides(),
+                    base_env=self._build_local_base_env(),
+                    **self._container_hooks(container),
+                )
+        except BaseException:
+            self._discard_container(container)
+            raise
+        if self.job_type in LOCAL_JOB_TYPES:
+            self._track_container(container, process)
+            return process
         elif self.job_type == "slurm_docker":
             assert isinstance(self.config, SlurmDockerJobConfig)
             return submit_slurm_docker(
@@ -383,7 +532,7 @@ class JobScheduler:
         else:
             if isinstance(job.job_id, ProcessWithLogging):
                 if (
-                    isinstance(self.config, LocalJobConfig)
+                    isinstance(self.config, (LocalJobConfig, LocalContainerJobConfig))
                     and self.config.time
                     and job.start_time
                 ):
@@ -461,7 +610,7 @@ class JobScheduler:
     ) -> Union[str, ProcessWithLogging]:
         """Submit a job asynchronously without blocking the event loop."""
         loop = asyncio.get_event_loop()
-        if self.job_type == "local":
+        if self.job_type in LOCAL_JOB_TYPES:
             # Here, in the loop's thread: the executor's cannot hook signals.
             kill_evaluators_on_fatal_signals()
 
@@ -533,10 +682,34 @@ class JobScheduler:
         return await loop.run_in_executor(self.executor, self._cancel_job, job_id)
 
     def shutdown(self):
-        """Cancel evaluations `run` still waits on, then stop the executor."""
+        """Cancel evaluations `run` still waits on, then stop the executor.
+
+        Then end every container this scheduler launched and has not finished
+        with, and remove whatever else carries its run label, such as one whose
+        client died on its own. Only this scheduler's: a sweep of every Shinka
+        container would end concurrent runs on the same machine.
+        """
         with self._state_lock:
             self._closed = True
             seed_jobs = list(self._seed_jobs)
         for job_id in seed_jobs:
             self._cancel_job(job_id)
         self.executor.shutdown(wait=True)
+        if self._container is None:
+            return
+        with self._state_lock:
+            containers = dict(self._live_containers)
+        env = self._control_env()
+        for name, process in containers.items():
+            if process is not None:
+                # Kills a running client; either way removes the container
+                # and collects or discards its output.
+                self._cancel_job(process)
+                with self._state_lock:
+                    still_live = name in self._live_containers
+                if not still_live:
+                    continue
+            local_container.remove_container(self._container.executable, name, env)
+        local_container.remove_run_containers(
+            self._container.executable, self.run_id, env
+        )

@@ -64,7 +64,13 @@ from shinka.core.endpoint_failures import (
     probabilities_without,
 )
 from shinka.embed import AsyncEmbeddingClient
-from shinka.launch import JobScheduler, JobConfig, LocalJobConfig
+from shinka.launch import JobScheduler, JobConfig
+from shinka.launch.job_config import (
+    LOCAL_JOB_TYPES,
+    LocalContainerJobConfig,
+    is_local_job_config,
+)
+from shinka.launch.local_container import raw_container_output
 from shinka.edit.async_apply import (
     apply_patch_async,
     get_code_embedding_async,
@@ -447,7 +453,15 @@ class ShinkaEvolveRunner:
 
         # Handle evaluate_str: write to file and update config path
         if evaluate_str is not None:
-            evaluate_path = Path(self.results_dir) / "evaluate.py"
+            if isinstance(self.job_config, LocalContainerJobConfig):
+                # Containers mount evaluator.parent read-only: keep it separate
+                # from results_dir so candidates cannot see the run database,
+                # logs, or other generations.
+                eval_dir = Path(self.results_dir) / "_evaluator"
+                eval_dir.mkdir(parents=True, exist_ok=True)
+                evaluate_path = eval_dir / "evaluate.py"
+            else:
+                evaluate_path = Path(self.results_dir) / "evaluate.py"
             evaluate_path.write_text(evaluate_str, encoding="utf-8")
             self.job_config.eval_program_path = str(evaluate_path)
             if self.verbose:
@@ -1116,7 +1130,7 @@ class ShinkaEvolveRunner:
                 )
             return granted
 
-        if isinstance(self.job_config, LocalJobConfig):
+        if is_local_job_config(self.job_config):
             max_evaluation_jobs = grant(
                 "max_evaluation_jobs",
                 max_evaluation_jobs,
@@ -1143,7 +1157,7 @@ class ShinkaEvolveRunner:
 
     def _configure_local_job_runtime(self, cpu_count: int) -> None:
         """Tune local evaluation subprocess runtime defaults for scaling."""
-        if not isinstance(self.job_config, LocalJobConfig):
+        if not is_local_job_config(self.job_config):
             return
 
         if self.job_config.numeric_threads_per_job is None:
@@ -6623,7 +6637,7 @@ class ShinkaEvolveRunner:
         note_runtime = getattr(self.scheduler, "note_successful_runtime", None)
         if (
             note_runtime is None
-            or getattr(self.scheduler, "job_type", None) != "local"
+            or getattr(self.scheduler, "job_type", None) not in LOCAL_JOB_TYPES
             or getattr(self.job_config, "time", None)
         ):
             return
@@ -7815,7 +7829,11 @@ class ShinkaEvolveRunner:
         previous = staging_dir / "previous"
         try:
             if has_matching_artifacts:
-                shutil.copytree(source_dir, replacement)
+                # Not the raw output of an evaluation container: what it
+                # wrote that is safe to read is in the results directory.
+                shutil.copytree(
+                    source_dir, replacement, ignore=raw_container_output(source_dir)
+                )
             else:
                 replacement.mkdir()
                 (replacement / source_file.name).write_text(program.code, encoding="utf-8")

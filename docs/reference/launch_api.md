@@ -16,6 +16,18 @@ environment.
 
 ---
 
+## `LocalContainerJobConfig`
+
+Local execution where each evaluation runs in its own Docker or Podman
+container.
+
+::: shinka.launch.job_config.LocalContainerJobConfig
+    handler: python
+    options:
+      show_source: false
+
+---
+
 ## `SlurmCondaJobConfig`
 
 SLURM-backed execution with a Conda environment or sourced activation script.

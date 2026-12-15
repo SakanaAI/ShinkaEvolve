@@ -53,3 +53,65 @@ jobs:
         with:
           name: coverage-xml
           path: coverage.xml
+
+  container-launcher:
+    # Separate from the checks above, so a runner image change in Docker or
+    # Podman cannot fail them.
+    name: Container launcher (${{ matrix.runtime }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: ["docker", "podman"]
+    env:
+      UV_PYTHON: "3.11"
+      SHINKA_CONTAINER_LIVE_RUNTIME: ${{ matrix.runtime }}
+      SHINKA_CONTAINER_LIVE_IMAGE: public.ecr.aws/docker/library/python:3.12-slim
+      SHINKA_CONTAINER_LIVE_TASK_IMAGE: localhost/shinka-task:ci
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install Podman's init helper
+        if: matrix.runtime == 'podman'
+        run: |
+          if ! command -v catatonit && [ ! -x /usr/libexec/podman/catatonit ]; then
+            sudo apt-get install -y --no-install-recommends catatonit \
+              || { sudo apt-get update && sudo apt-get install -y --no-install-recommends catatonit; }
+          fi
+          podman info --format 'cgroups {{.Host.CgroupsVersion}} {{.Host.CgroupControllers}}, rootless {{.Host.Security.Rootless}}'
+
+      # Stage a minimal build context without .venv and pin dependencies from uv.lock.
+      - name: Pull the base image and build an image with shinka
+        run: |
+          ${{ matrix.runtime }} pull "$SHINKA_CONTAINER_LIVE_IMAGE"
+          BUILD_CTX="$RUNNER_TEMP/shinka-build-ctx"
+          rm -rf "$BUILD_CTX"
+          mkdir -p "$BUILD_CTX"
+          cp pyproject.toml README.md LICENSE "$BUILD_CTX/"
+          cp -R shinka "$BUILD_CTX/shinka"
+          uv export --locked --no-dev --no-emit-project --no-hashes -o "$BUILD_CTX/requirements.txt"
+          printf '%s\n' \
+            "FROM $SHINKA_CONTAINER_LIVE_IMAGE" \
+            "COPY requirements.txt pyproject.toml README.md LICENSE /src/" \
+            "COPY shinka /src/shinka" \
+            "RUN pip install --no-cache-dir -r /src/requirements.txt && pip install --no-cache-dir --no-deps /src" > "$RUNNER_TEMP/Containerfile"
+          ${{ matrix.runtime }} build -t "$SHINKA_CONTAINER_LIVE_TASK_IMAGE" -f "$RUNNER_TEMP/Containerfile" "$BUILD_CTX"
+
+      - name: Install project
+        run: uv sync --locked --dev
+
+      - name: Live container launcher tests
+        run: uv run pytest -q -rA -s tests/test_local_container_live.py
