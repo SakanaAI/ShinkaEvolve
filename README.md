@@ -16,6 +16,22 @@
 
 [`shinka`](https://sakana.ai/shinka-evolve/) is a framework that combines Large Language Models (LLMs) with evolutionary algorithms to drive scientific discovery. By leveraging the creative capabilities of LLMs and the optimization power of evolutionary search, `shinka` enables automated exploration and improvement of scientific code. The system is inspired by the [AI Scientist](https://sakana.ai/ai-scientist/), [AlphaEvolve](https://deepmind.google/discover/blog/alphaevolve-a-gemini-powered-coding-agent-for-designing-advanced-algorithms/) and the [Darwin Goedel Machine](https://sakana.ai/dgm/): It maintains a population of programs that evolve over generations, with an ensemble of LLMs acting as intelligent mutation operators that suggest code improvements.
 
+> [!TIP]
+> **Set up with any coding agent** — copy into Claude Code, Codex, Cursor, etc.:
+>
+> ```text
+> Install ShinkaEvolve (`shinka-evolve`, Python >=3.10) and all bundled agent skills
+> from https://github.com/SakanaAI/ShinkaEvolve:
+> 1. Install `shinka-evolve` into an active/new venv via `uv pip install shinka-evolve`
+>    (or `pip install shinka-evolve`).
+> 2. Install all skills (`shinka-setup`, `shinka-convert`, `shinka-run`, `shinka-inspect`)
+>    via `npx skills add SakanaAI/ShinkaEvolve --skill '*' -g -y` (with your agent's `-a`
+>    flag, or copy `skills/` into your agent's skills folder).
+> 3. Verify with `shinka_run --help` and `shinka_models` (never print API keys); if no
+>    provider keys are set, tell me which `.env` keys or `headless/<agent>` setup to use.
+> 4. Summarize version, skill paths, and ready models, then ask what I want to evolve.
+> ```
+
 ---
 
 **May 2026 Update**: Added [Headless](https://github.com/RobertTLange/headless-cli) CLI-backed mutation models for subscription-backed agent usage. Use model strings such as `headless/codex@gpt-5.5?effort=high` or `headless/claude`. Check the [example](https://github.com/SakanaAI/ShinkaEvolve/tree/main/examples/sine_approx_headless) for more detail.
