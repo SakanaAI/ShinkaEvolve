@@ -1409,7 +1409,10 @@ def test_permissions_come_back_only_once_the_container_is_gone(
     real_chmod = os.chmod
 
     def chmod(path: Any, mode: int, **kwargs: Any) -> None:
-        changed.append(os.path.relpath(path, output))
+        if kwargs.get("dir_fd") is not None:
+            changed.append(str(path))
+        else:
+            changed.append(os.path.relpath(path, output))
         real_chmod(path, mode, **kwargs)
 
     monkeypatch.setattr(local_container.os, "chmod", chmod)
@@ -1418,7 +1421,85 @@ def test_permissions_come_back_only_once_the_container_is_gone(
 
     # Directories only, top down: a running container could swap one for a
     # link between the check and the change.
-    assert changed == ([".", "a", os.path.join("a", "b")] if gone else [])
+    expected = [".", "a", "b"] if local_container._CLEANUP_DIR_FDS else [
+        ".",
+        "a",
+        os.path.join("a", "b"),
+    ]
+    assert changed == (expected if gone else [])
+    assert not output.exists()
+
+
+def test_wide_sibling_directories_keep_open_fds_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output, results = _output(tmp_path)
+    for index in range(150):
+        subdir = output / f"d{index:03d}"
+        subdir.mkdir()
+        (subdir / "ok.txt").write_text("ok", encoding="utf-8")
+    (output / "metrics.json").write_text('{"score": 1}', encoding="utf-8")
+
+    open_dirs = 0
+    peak_dirs = 0
+    real_child = local_container._SourceDir.child
+    real_close = local_container._SourceDir.close
+
+    def tracked_child(self: local_container._SourceDir, name: str) -> local_container._SourceDir:
+        nonlocal open_dirs, peak_dirs
+        child = real_child(self, name)
+        open_dirs += 1
+        peak_dirs = max(peak_dirs, open_dirs)
+        return child
+
+    def tracked_close(self: local_container._SourceDir) -> None:
+        nonlocal open_dirs
+        if self.fd is not None:
+            open_dirs = max(0, open_dirs - 1)
+        real_close(self)
+
+    monkeypatch.setattr(local_container._SourceDir, "child", tracked_child)
+    monkeypatch.setattr(local_container._SourceDir, "close", tracked_close)
+
+    local_container.collect_output(output, results)
+
+    assert peak_dirs <= 2
+    assert (results / "metrics.json").read_text(encoding="utf-8") == '{"score": 1}'
+    assert (results / "d149" / "ok.txt").read_text(encoding="utf-8") == "ok"
+
+
+@POSIX_ONLY
+def test_deep_locked_output_tree_is_removed_without_recursion_error(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "deep_output"
+    output.mkdir()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    depth = 1200  # deeper than Python's recursion limit and Linux's PATH_MAX (>4096)
+    fd = os.open(output, flags)
+    locked_parent_fd: Optional[int] = None
+    try:
+        for level in range(depth):
+            name = "abcd"
+            os.mkdir(name, 0o700, dir_fd=fd)
+            next_fd = os.open(name, flags, dir_fd=fd)
+            if level == depth - 5:
+                locked_parent_fd = os.dup(fd)
+            os.close(fd)
+            fd = next_fd
+        leaf_fd = os.open("leaf.txt", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+        os.write(leaf_fd, b"x")
+        os.close(leaf_fd)
+    finally:
+        os.close(fd)
+    assert locked_parent_fd is not None
+    try:
+        os.chmod("abcd", 0o000, dir_fd=locked_parent_fd)
+    finally:
+        os.close(locked_parent_fd)
+
+    local_container._remove_output_dir(output, container_gone=True)
+
     assert not output.exists()
 
 

@@ -169,6 +169,13 @@ _DIR_FDS = (
     and hasattr(os, "O_DIRECTORY")
     and hasattr(os, "O_NOFOLLOW")
 )
+_CLEANUP_DIR_FDS = (
+    _DIR_FDS
+    and os.unlink in os.supports_dir_fd
+    and os.rmdir in os.supports_dir_fd
+    and os.chmod in os.supports_dir_fd
+)
+_CLEANUP_FD_WINDOW = 64
 
 
 @dataclass(frozen=True)
@@ -839,17 +846,10 @@ def collect_output(source: Path, target: Path) -> None:
     """
     progress = _Collection()
     root = _SourceDir.open_root(source)
-    stack: List[Tuple[_SourceDir, Path, int]] = [(root, target, 0)]
     try:
-        while stack and not progress.stopped:
-            directory, destination_dir, depth = stack.pop()
-            try:
-                _collect_directory(directory, destination_dir, depth, stack, progress)
-            finally:
-                directory.close()
+        _collect_directory(root, target, 0, progress)
     finally:
-        for directory, _, _ in stack:
-            directory.close()
+        root.close()
     if progress.stopped:
         logger.warning(
             "Stopped collecting the output for %s after %d entries",
@@ -869,9 +869,11 @@ def _collect_directory(
     directory: _SourceDir,
     destination_dir: Path,
     depth: int,
-    stack: List[Tuple[_SourceDir, Path, int]],
     progress: _Collection,
 ) -> None:
+    # Descend one child at a time after closing scandir so open directory FDs
+    # stay O(depth) (<= MAX_OUTPUT_DEPTH + 2) instead of O(width).
+    subdirs: List[Tuple[str, Path]] = []
     for entry in directory.entries():
         progress.entries += 1
         relative = os.path.join(directory.path, entry.name)
@@ -884,11 +886,7 @@ def _collect_directory(
             if depth == 0 and entry.name in LAUNCHER_LOGS:
                 progress.leave(f"{entry.name} (the launcher's log)")
             elif stat.S_ISDIR(mode) and depth < MAX_OUTPUT_DEPTH:
-                if not (destination.is_dir() and not destination.is_symlink()):
-                    if os.path.lexists(destination):
-                        _clear(destination)
-                    destination.mkdir()
-                stack.append((directory.child(entry.name), destination, depth + 1))
+                subdirs.append((entry.name, destination))
             elif stat.S_ISREG(mode) and progress.files < MAX_OUTPUT_FILES:
                 if os.path.lexists(destination):
                     _clear(destination)
@@ -902,6 +900,166 @@ def _collect_directory(
                 progress.leave(f"{relative} (not a file or directory, or past a limit)")
         except OSError as e:
             progress.leave(f"{relative} ({e})")
+
+    for name, destination in subdirs:
+        if progress.stopped:
+            return
+        relative = os.path.join(directory.path, name)
+        try:
+            child = directory.child(name)
+        except OSError as e:
+            progress.leave(f"{relative} ({e})")
+            continue
+        try:
+            if not (destination.is_dir() and not destination.is_symlink()):
+                if os.path.lexists(destination):
+                    _clear(destination)
+                destination.mkdir()
+            _collect_directory(child, destination, depth + 1, progress)
+        except OSError as e:
+            progress.leave(f"{relative} ({e})")
+        finally:
+            child.close()
+
+
+@dataclass
+class _CleanupFrame:
+    name: str
+    fd: Optional[int]
+    subdirs: Optional[List[str]] = None
+
+
+def _reopen_cleanup_tail(
+    frames: List[_CleanupFrame], open_indices: List[int]
+) -> bool:
+    """Re-open the top of a deep cleanup stack from root_fd without using '..'."""
+    if frames[-1].fd is not None:
+        return True
+    root_fd = frames[0].fd
+    if root_fd is None:
+        return False
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    keep_from = max(1, len(frames) - (_CLEANUP_FD_WINDOW - 1))
+    cur_fd = root_fd
+    temp_fd: Optional[int] = None
+    try:
+        for index in range(1, len(frames)):
+            next_fd = os.open(frames[index].name, flags, dir_fd=cur_fd)
+            if temp_fd is not None:
+                os.close(temp_fd)
+                temp_fd = None
+            if index >= keep_from:
+                frames[index].fd = next_fd
+                open_indices.append(index)
+            else:
+                temp_fd = next_fd
+            cur_fd = next_fd
+    except OSError:
+        if temp_fd is not None:
+            os.close(temp_fd)
+        return False
+    except BaseException:
+        if temp_fd is not None:
+            os.close(temp_fd)
+        raise
+    return True
+
+
+def _rmtree_dir_fd(path: Path, *, restore_permissions: bool) -> None:
+    """Iteratively remove a directory tree via dir_fd with bounded FDs.
+
+    Handles arbitrarily deep trees without hitting Python's recursion limit,
+    PATH_MAX, or RLIMIT_NOFILE, and never follows symlinks or '..'.
+    """
+    try:
+        mode = os.lstat(path).st_mode
+    except OSError:
+        return
+    if not stat.S_ISDIR(mode):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return
+    if restore_permissions:
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        root_fd = os.open(path, flags)
+    except OSError:
+        return
+    frames: List[_CleanupFrame] = [_CleanupFrame("", root_fd)]
+    open_indices: List[int] = [0]
+    try:
+        while frames:
+            if not _reopen_cleanup_tail(frames, open_indices):
+                frame = frames.pop()
+                if frame.fd is not None:
+                    os.close(frame.fd)
+                    open_indices.pop()
+                continue
+            frame = frames[-1]
+            assert frame.fd is not None
+            if frame.subdirs is None:
+                subdirs: List[str] = []
+                try:
+                    with os.scandir(frame.fd) as listing:
+                        for entry in listing:
+                            try:
+                                if entry.is_dir(follow_symlinks=False):
+                                    subdirs.append(entry.name)
+                                else:
+                                    os.unlink(entry.name, dir_fd=frame.fd)
+                            except OSError:
+                                continue
+                except OSError:
+                    pass
+                frame.subdirs = subdirs
+            if frame.subdirs:
+                child_name = frame.subdirs.pop()
+                if restore_permissions:
+                    try:
+                        os.chmod(child_name, 0o700, dir_fd=frame.fd)
+                    except OSError:
+                        pass
+                try:
+                    child_fd = os.open(child_name, flags, dir_fd=frame.fd)
+                except OSError:
+                    continue
+                if len(open_indices) >= _CLEANUP_FD_WINDOW:
+                    evict = open_indices.pop(1)
+                    evicted_fd = frames[evict].fd
+                    if evicted_fd is not None:
+                        os.close(evicted_fd)
+                        frames[evict].fd = None
+                frames.append(_CleanupFrame(child_name, child_fd))
+                open_indices.append(len(frames) - 1)
+            else:
+                done = frames.pop()
+                if done.fd is not None:
+                    os.close(done.fd)
+                    open_indices.pop()
+                if frames and _reopen_cleanup_tail(frames, open_indices):
+                    parent_fd = frames[-1].fd
+                    if parent_fd is not None:
+                        try:
+                            os.rmdir(done.name, dir_fd=parent_fd)
+                        except OSError:
+                            pass
+    finally:
+        for frame in frames:
+            if frame.fd is not None:
+                try:
+                    os.close(frame.fd)
+                except OSError:
+                    pass
+    try:
+        os.rmdir(path)
+    except OSError:
+        pass
 
 
 def _grant_directories(path: Path) -> None:
@@ -929,9 +1087,15 @@ def _grant_directories(path: Path) -> None:
 
 def _remove_output_dir(path: Path, container_gone: bool) -> None:
     """Delete an output directory, even parts the container made read-only."""
-    if container_gone:
-        _grant_directories(path)
-    shutil.rmtree(path, ignore_errors=True)
+    if _CLEANUP_DIR_FDS:
+        _rmtree_dir_fd(path, restore_permissions=container_gone)
+    else:
+        if container_gone:
+            _grant_directories(path)
+        try:
+            shutil.rmtree(path, ignore_errors=True)
+        except RecursionError:
+            pass
     if os.path.lexists(path):
         logger.error(
             "Could not delete %s, which holds an evaluation container's raw "
