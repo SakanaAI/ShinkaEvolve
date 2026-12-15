@@ -81,13 +81,12 @@ if os.environ.pop("SHINKA_DEADLINE_INIT", "") == "1":
         os._exit(125)
 deadline = time.monotonic() + float(sys.argv[1])
 child = subprocess.Popen(sys.argv[2:])
+pending_signals = []
 
 
 def forward(signum, frame):
-    try:
-        child.send_signal(signum)
-    except OSError:
-        pass
+    if signum not in pending_signals:
+        pending_signals.append(signum)
 
 
 for name in ("SIGTERM", "SIGINT", "SIGHUP"):
@@ -100,6 +99,15 @@ def leave(code):
 
 
 while True:
+    while pending_signals:
+        signum = pending_signals.pop(0)
+        try:
+            if os.name == "posix":
+                os.kill(child.pid, signum)
+            else:
+                child.send_signal(signum)
+        except OSError:
+            pass
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         try:
@@ -686,9 +694,22 @@ def build_container_command(
 def _remove(executable: str, container: str, env: Mapping[str, str]) -> bool:
     """Remove a container; True once it is known to be gone."""
     deadline = time.monotonic() + CONTROL_TIMEOUT_SECONDS
+    attempt = 0
     while True:
+        remaining = deadline - time.monotonic()
+        if attempt > 0 and remaining <= 0:
+            logger.warning(
+                "Could not remove evaluation container %s: timed out", container
+            )
+            return False
+        timeout = (
+            CONTROL_TIMEOUT_SECONDS
+            if attempt == 0 or CONTROL_TIMEOUT_SECONDS <= 0
+            else remaining
+        )
+        attempt += 1
         try:
-            result = _control([executable, "rm", "-f", container], env)
+            result = _control([executable, "rm", "-f", container], env, timeout=timeout)
         except (OSError, RuntimeError) as e:
             logger.warning("Could not remove evaluation container %s: %s", container, e)
             return False
@@ -698,14 +719,13 @@ def _remove(executable: str, container: str, env: Mapping[str, str]) -> bool:
         if any(message in failure.casefold() for message in _GONE_MESSAGES):
             return True
         # Another removal is under way, possibly still killing the container.
-        if _IN_PROGRESS_MESSAGE not in failure.casefold() or (
-            time.monotonic() > deadline
-        ):
+        remaining = deadline - time.monotonic()
+        if _IN_PROGRESS_MESSAGE not in failure.casefold() or remaining <= 0:
             logger.warning(
                 "Could not remove evaluation container %s: %s", container, failure
             )
             return False
-        time.sleep(0.5)
+        time.sleep(min(0.5, remaining))
 
 
 def remove_container(executable: str, name: str, env: Mapping[str, str]) -> None:

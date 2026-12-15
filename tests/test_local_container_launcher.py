@@ -1123,6 +1123,49 @@ def test_deadline_process_refuses_to_run_other_than_first(
     assert "first" in result.stderr
 
 
+@POSIX_ONLY
+def test_deadline_process_forwards_signal_and_exits_with_orphan_alive() -> None:
+    import signal
+
+    # Child spawns a sleeping grandchild, then exits with code 7 on SIGTERM.
+    child_code = (
+        "import signal, subprocess, sys, time; "
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        "signal.signal(signal.SIGTERM, lambda s, f: sys.exit(7)); "
+        "print('READY', flush=True); "
+        "time.sleep(30)"
+    )
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            local_container.DEADLINE_INIT,
+            "30",
+            sys.executable,
+            "-c",
+            child_code,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "READY"
+        started = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        code = proc.wait(timeout=10)
+        assert code == 7
+        assert time.monotonic() - started < 10
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.wait(timeout=10)
+
+
 # --- Collecting the output ----------------------------------------------------
 
 
@@ -1364,6 +1407,38 @@ def test_a_removal_that_stays_in_progress_collects_nothing(
 
     assert not (results / "metrics.json").exists()
     assert not output.exists()
+
+
+def test_remove_shrinks_timeout_to_remaining_deadline_on_retries(
+    fake_runtime: FakeRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [100.0]
+
+    def fake_monotonic() -> float:
+        return now[0]
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(local_container, "CONTROL_TIMEOUT_SECONDS", 10.0)
+    monkeypatch.setattr(local_container.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(local_container.time, "sleep", fake_sleep)
+
+    in_progress = "removal of container c1 is already in progress"
+    timeouts: List[float] = []
+
+    def fake_run(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        timeouts.append(kwargs["timeout"])
+        now[0] += 4.0  # simulate a 4s daemon response
+        if len(timeouts) == 1:
+            return subprocess.CompletedProcess(list(cmd), 1, "", in_progress)
+        return subprocess.CompletedProcess(list(cmd), 0, "", "")
+
+    monkeypatch.setattr(local_container.subprocess, "run", fake_run)
+
+    assert local_container._remove("/usr/bin/docker", "c1", {}) is True
+    assert timeouts[0] == 10.0
+    assert 0 < timeouts[1] <= 6.0
 
 
 def test_output_of_a_container_that_may_still_run_is_not_collected(
@@ -1821,6 +1896,75 @@ def test_a_launch_that_fails_leaves_no_output_directory(
     assert scheduler._live_containers == {}
 
 
+def test_failed_log_threads_never_regrants_permissions_if_container_still_running(
+    tmp_path: Path, fake_runtime: FakeRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scheduler = JobScheduler("local_container", _config(tmp_path))
+    fake_runtime.rm_answers = [(1, "permission denied"), (1, "permission denied")]
+    program, results = _generation(tmp_path)
+    gone_flags: List[bool] = []
+    real_remove_output = local_container._remove_output_dir
+
+    def spy_remove_output(path: Path, container_gone: bool) -> None:
+        gone_flags.append(container_gone)
+        real_remove_output(path, container_gone)
+
+    def fail_to_start(process: Any, files: Any, verbose: bool, group_id: Any) -> Any:
+        local_module._kill_and_reap(process, group_id)
+        raise RuntimeError("no more threads")
+
+    monkeypatch.setattr(local_container, "_remove_output_dir", spy_remove_output)
+    monkeypatch.setattr(local_module, "_start_log_threads", fail_to_start)
+    monkeypatch.setattr(
+        scheduler, "_build_command", lambda *a, **k: [sys.executable, "-c", "pass"]
+    )
+
+    with pytest.raises(RuntimeError, match="no more threads"):
+        scheduler.submit_async(program, results)
+
+    assert gone_flags == [False]
+    assert scheduler._live_containers == {}
+
+
+def test_run_failure_before_submit_discards_container_staging(
+    tmp_path: Path, fake_runtime: FakeRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scheduler = JobScheduler("local_container", _config(tmp_path))
+    program, results = _generation(tmp_path)
+
+    def fail_signals() -> None:
+        raise RuntimeError("signal hook failed")
+
+    monkeypatch.setattr(
+        scheduler_module, "kill_evaluators_on_fatal_signals", fail_signals
+    )
+
+    with pytest.raises(RuntimeError, match="signal hook failed"):
+        scheduler.run(program, results)
+
+    assert _output_dirs(tmp_path) == []
+    assert scheduler._live_containers == {}
+
+
+def test_shutdown_skips_redundant_rm_after_cancel_finished_container(
+    tmp_path: Path, fake_runtime: FakeRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scheduler = JobScheduler("local_container", _config(tmp_path))
+    program, results = _generation(tmp_path)
+    monkeypatch.setattr(scheduler, "_build_command", lambda *a, **k: list(SLEEPER))
+
+    scheduler.submit_async(program, results)
+    name = next(iter(scheduler._live_containers))
+    fake_runtime.calls.clear()
+
+    scheduler.shutdown()
+
+    rm_calls = [v for v in fake_runtime.verbs() if v == ["rm", "-f", name]]
+    # Once from on_kill and once from on_finish; not a third time from shutdown.
+    assert len(rm_calls) == 2
+    assert scheduler._live_containers == {}
+
+
 def test_timed_out_container_job_is_killed_and_removed(
     tmp_path: Path, fake_runtime: FakeRuntime
 ) -> None:
@@ -1985,6 +2129,31 @@ def test_hooks_run_when_the_log_threads_cannot_start(
             on_finish=lambda: calls.append("finish"),
         )
     assert calls == ["kill", "finish"]
+
+
+def test_finish_hook_runs_even_if_kill_reap_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: List[str] = []
+    process = submit(
+        str(tmp_path),
+        SLEEPER,
+        on_kill=lambda: calls.append("kill"),
+        on_finish=lambda: calls.append("finish"),
+    )
+    real_kill_and_reap = local_module._kill_and_reap
+
+    try:
+        # Simulate _kill_and_reap timing out with returncode still None.
+        monkeypatch.setattr(local_module, "_kill_and_reap", lambda proc, gid: None)
+        process.kill_for_timeout()
+        assert process.returncode is None
+        process.cleanup_logging()
+        assert calls == ["kill", "finish"]
+    finally:
+        monkeypatch.setattr(local_module, "_kill_and_reap", real_kill_and_reap)
+        process.kill_for_timeout()
+        process.cleanup_logging()
 
 
 # --- The async runner treats container jobs as local --------------------------

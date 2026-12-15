@@ -51,6 +51,7 @@ class ProcessWithLogging:
         self.launched_at = time.monotonic() if launched_at is None else launched_at
         self._exit_observed_at: Optional[float] = None
         self.was_killed = False
+        self._kill_attempted = False
         # Hooks for a container client, never run from a signal handler.
         # on_kill runs after a kill has reaped the process: killing the client
         # leaves its container running. on_finish runs once, when the logs of
@@ -75,6 +76,7 @@ class ProcessWithLogging:
         """Kill the evaluator's isolated group when available and reap the root."""
         self.was_killed = True
         _kill_and_reap(self.process, self._process_group_id)
+        self._kill_attempted = True
         if self.process.returncode is not None:
             _LIVE_PROCESSES.discard(self)
         _run_hook(self._on_kill, self.process.pid)
@@ -140,7 +142,7 @@ class ProcessWithLogging:
             except Exception as e:
                 logger.error(f"Error closing log file: {e}")
 
-        if self.process.returncode is not None:
+        if self.process.returncode is not None or self._kill_attempted:
             # Held while the hook runs: a second caller, about to read the
             # results, waits until they are in place.
             with self._finish_lock:

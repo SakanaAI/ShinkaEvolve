@@ -165,9 +165,10 @@ class JobScheduler:
 
     def _forget_container(
         self, evaluation: local_container.ContainerEvaluation
-    ) -> None:
+    ) -> bool:
+        sentinel = object()
         with self._state_lock:
-            self._live_containers.pop(evaluation.name, None)
+            return self._live_containers.pop(evaluation.name, sentinel) is not sentinel
 
     def _discard_container(
         self, evaluation: Optional[local_container.ContainerEvaluation]
@@ -175,8 +176,11 @@ class JobScheduler:
         """Clean up after an evaluation whose launch failed."""
         if evaluation is None:
             return
-        local_container.discard_evaluation(evaluation)
-        self._forget_container(evaluation)
+        # If `_finish_container` already ran (e.g. submit_local failed after
+        # Popen) and popped this entry, do not re-run cleanup with
+        # container_gone=True.
+        if self._forget_container(evaluation):
+            local_container.discard_evaluation(evaluation)
 
     def _finish_container(
         self, evaluation: local_container.ContainerEvaluation, env: Dict[str, str]
@@ -355,23 +359,18 @@ class JobScheduler:
             raise RuntimeError("JobScheduler is shut down and runs no more evaluations")
         job_id: Union[str, ProcessWithLogging]
         container = self._new_container_evaluation(results_dir_t)
-        try:
-            cmd = self._build_command(exec_fname_t, results_dir_t, container)
-        except BaseException:
-            self._discard_container(container)
-            raise
         start_time = time.time()
         timeout = None
         job_name = f"shinka-seed-{uuid4().hex}"
-
-        if self.job_type in LOCAL_JOB_TYPES:
-            assert isinstance(self.config, (LocalJobConfig, LocalContainerJobConfig))
-            timeout = self.config.time or None
-            if timeout is not None:
-                # Reject an invalid timeout before starting the subprocess.
-                parse_time_to_seconds(timeout)
-            kill_evaluators_on_fatal_signals()
-            try:
+        try:
+            cmd = self._build_command(exec_fname_t, results_dir_t, container)
+            if self.job_type in LOCAL_JOB_TYPES:
+                assert isinstance(self.config, (LocalJobConfig, LocalContainerJobConfig))
+                timeout = self.config.time or None
+                if timeout is not None:
+                    # Reject an invalid timeout before starting the subprocess.
+                    parse_time_to_seconds(timeout)
+                kill_evaluators_on_fatal_signals()
                 job_id = submit_local(
                     results_dir_t,
                     cmd,
@@ -381,9 +380,11 @@ class JobScheduler:
                     base_env=self._build_local_base_env(),
                     **self._container_hooks(container),
                 )
-            except BaseException:
-                self._discard_container(container)
-                raise
+        except BaseException:
+            self._discard_container(container)
+            raise
+
+        if self.job_type in LOCAL_JOB_TYPES:
             if isinstance(job_id, ProcessWithLogging):
                 self._track_container(container, job_id)
         elif self.job_type == "slurm_docker":
@@ -704,6 +705,10 @@ class JobScheduler:
                 # Kills a running client; either way removes the container
                 # and collects or discards its output.
                 self._cancel_job(process)
+                with self._state_lock:
+                    still_live = name in self._live_containers
+                if not still_live:
+                    continue
             local_container.remove_container(self._container.executable, name, env)
         local_container.remove_run_containers(
             self._container.executable, self.run_id, env
