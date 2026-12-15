@@ -243,7 +243,9 @@ def _is_secret_name(name: str) -> bool:
     return name in _SECRET_NAMES or name.startswith(".env.")
 
 
-def find_unsafe_entries(directory: Path) -> List[str]:
+def find_unsafe_entries(
+    directory: Path, *, limit: Optional[int] = 5
+) -> List[str]:
     """What must not be mounted into an evaluation, anywhere under a directory.
 
     Dotenv files and git metadata hold secrets. A read-only mount does not
@@ -256,28 +258,35 @@ def find_unsafe_entries(directory: Path) -> List[str]:
             f"Cannot check {error.filename} before mounting it: {error}"
         ) from None
 
-    device = os.lstat(directory).st_dev
+    root = os.path.realpath(directory)
     found: List[str] = []
-    for root, dirs, files in os.walk(directory, onerror=unreadable):
+    for point in _mount_points():
+        if point != root and os.path.commonpath([point, root]) == root:
+            found.append(f"{point} (another mount)")
+            if limit is not None and len(found) >= limit:
+                return found
+
+    device = os.lstat(directory).st_dev
+    for walk_root, dirs, files in os.walk(directory, onerror=unreadable):
+        pruned = set()
         for name in (*dirs, *files):
-            path = os.path.join(root, name)
+            path = os.path.join(walk_root, name)
             if _is_secret_name(name):
                 found.append(path)
-                continue
-            mode = os.lstat(path).st_mode
-            if stat.S_ISREG(mode) or stat.S_ISLNK(mode):
-                continue  # a link resolves inside the container, not here
-            if not stat.S_ISDIR(mode):
-                found.append(f"{path} (a socket, pipe or device)")
-            elif os.lstat(path).st_dev != device:
-                found.append(f"{path} (another filesystem)")
-        dirs[:] = [name for name in dirs if not _is_secret_name(name)]
-    root = os.path.realpath(directory)
-    found.extend(
-        f"{point} (another mount)"
-        for point in _mount_points()
-        if point != root and os.path.commonpath([point, root]) == root
-    )
+                pruned.add(name)
+            else:
+                info = os.lstat(path)
+                mode = info.st_mode
+                if stat.S_ISREG(mode) or stat.S_ISLNK(mode):
+                    continue  # a link resolves inside the container, not here
+                if not stat.S_ISDIR(mode):
+                    found.append(f"{path} (a socket, pipe or device)")
+                elif info.st_dev != device:
+                    found.append(f"{path} (another filesystem)")
+                    pruned.add(name)
+            if limit is not None and len(found) >= limit:
+                return found
+        dirs[:] = [name for name in dirs if name not in pruned]
     return found
 
 
@@ -415,7 +424,6 @@ def _probe_runtime(
             limit
             for limit, key in (
                 ("memory", "MemoryLimit"),
-                ("swap", "SwapLimit"),
                 ("pids", "PidsLimit"),
             )
             if info.get(key) is not True
@@ -504,6 +512,7 @@ def _probe_limits(
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
             "--network=none",
+            "--init=false" if config.time else "--init",
             *runtime_args,
             *_limit_args(config),
             *identity,
@@ -684,7 +693,7 @@ def build_container_command(
         "--results_dir",
         RESULTS_DIR,
     ]
-    for key, value in config.extra_cmd_args.items():
+    for key, value in (config.extra_cmd_args or {}).items():
         evaluator += [f"--{key}", str(value)]
     if deadline is not None:
         evaluator = ["-c", DEADLINE_INIT, str(float(deadline)), "python", *evaluator]

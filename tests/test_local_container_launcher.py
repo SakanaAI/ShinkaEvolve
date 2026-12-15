@@ -396,7 +396,7 @@ def test_runtime_without_cgroup_v2_fails_closed(
         JobScheduler("local_container", _config(tmp_path, runtime=runtime))
 
 
-@pytest.mark.parametrize("limit", ["MemoryLimit", "SwapLimit", "PidsLimit"])
+@pytest.mark.parametrize("limit", ["MemoryLimit", "PidsLimit"])
 def test_docker_that_cannot_enforce_a_limit_fails_closed(
     tmp_path: Path, fake_runtime: FakeRuntime, limit: str
 ) -> None:
@@ -438,9 +438,21 @@ def test_limits_the_probe_container_does_not_get_fail_closed(
 def test_swap_limit_is_moot_on_a_host_without_swap(
     tmp_path: Path, fake_runtime: FakeRuntime
 ) -> None:
+    # Docker reports SwapLimit=False on swapless hosts without memory.swap.max.
+    fake_runtime.limits["SwapLimit"] = False
     fake_runtime.applied = {"swap": None, "host_swap_kb": 0}
 
     JobScheduler("local_container", _config(tmp_path)).shutdown()
+
+
+def test_docker_without_swap_limit_fails_when_host_has_swap(
+    tmp_path: Path, fake_runtime: FakeRuntime
+) -> None:
+    fake_runtime.limits["SwapLimit"] = False
+    fake_runtime.applied = {"swap": None, "host_swap_kb": 4096}
+
+    with pytest.raises(RuntimeError, match="memory.swap.max"):
+        JobScheduler("local_container", _config(tmp_path))
 
 
 @pytest.mark.parametrize("runtime", ["docker", "podman"])
@@ -459,6 +471,7 @@ def test_probe_container_runs_isolated_with_the_requested_limits(
         "--read-only",
         "--cap-drop=ALL",
         "--network=none",
+        "--init",
         "--memory=512m",
         "--memory-swap=512m",
         "--pids-limit=32",
@@ -468,6 +481,17 @@ def test_probe_container_runs_isolated_with_the_requested_limits(
         assert flag in probe, flag
     assert probe[probe.index(IMAGE_ID) + 1 :] == ["-c", local_container.LIMITS_PROBE]
     assert not any(a.startswith("--mount") for a in probe)
+
+
+def test_probe_container_matches_init_setting_when_time_is_set(
+    tmp_path: Path, fake_runtime: FakeRuntime
+) -> None:
+    JobScheduler(
+        "local_container", _config(tmp_path, runtime="podman", time="00:05:00")
+    ).shutdown()
+    probe = fake_runtime.probe_run()
+
+    assert "--init=false" in probe and "--init" not in probe
 
 
 def test_missing_image_fails_closed_and_is_never_pulled(
@@ -1036,6 +1060,54 @@ def test_extra_cmd_args_follow_the_evaluator(
     )
 
     assert _after_image(_command(scheduler, tmp_path))[-2:] == ["--num_runs", "3"]
+
+
+def test_extra_cmd_args_none_is_tolerated(
+    tmp_path: Path, fake_runtime: FakeRuntime
+) -> None:
+    scheduler = JobScheduler(
+        "local_container", _config(tmp_path, extra_cmd_args=None)
+    )
+
+    tail = _after_image(_command(scheduler, tmp_path))
+    assert tail == [
+        "/shinka/evaluator/evaluate.py",
+        "--program_path",
+        "/shinka/program/main.py",
+        "--results_dir",
+        "/shinka/results",
+    ]
+
+
+def test_find_unsafe_entries_prunes_foreign_filesystems_and_stops_early(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "task"
+    foreign = root / "mounted_dataset"
+    deep = foreign / "deep"
+    deep.mkdir(parents=True)
+    (deep / "file.txt").write_text("x", encoding="utf-8")
+    real_lstat = os.lstat
+    visited: List[Path] = []
+
+    def fake_lstat(path: Any) -> os.stat_result:
+        p = Path(path)
+        visited.append(p)
+        result = real_lstat(path)
+        if p == foreign:
+            fields = list(result)
+            fields[stat.ST_DEV] = result.st_dev + 1
+            return os.stat_result(fields)
+        return result
+
+    monkeypatch.setattr(local_container.os, "lstat", fake_lstat)
+    monkeypatch.setattr(local_container, "_mount_points", lambda: [])
+
+    found = local_container.find_unsafe_entries(root)
+
+    assert found == [f"{foreign} (another filesystem)"]
+    assert deep not in visited
+    assert visited.count(foreign) == 1
 
 
 def test_paths_the_mount_syntax_cannot_carry_are_refused(
