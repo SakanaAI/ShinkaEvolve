@@ -33,7 +33,7 @@ Concurrency is configured on `ShinkaEvolveRunner`, not on `EvolutionConfig`.
 | `num_generations` | `int` | `50` | Target number of generations. |
 | `max_patch_resamples` | `int` | `3` | Max patch resample loops per novelty attempt. |
 | `max_patch_attempts` | `int` | `1` | Max attempts to produce a syntactically valid patch. |
-| `job_type` | `str` | `'local'` | Job backend: `local`, `slurm_docker`, `slurm_conda`. |
+| `job_type` | `str` | `'local'` | Job backend: `local`, `local_container`, `slurm_docker`, `slurm_conda`. |
 | `language` | `str` | `'python'` | Language tag for prompts + file handling. |
 | `llm_models` | `List[str]` | `['gpt-5-mini', 'gemini-3-flash-preview', 'gemini-3.1-pro-preview', 'gpt-5.4']` | Mutation model pool. |
 | `llm_dynamic_selection` | `Optional[Union[str, BanditBase]]` | `'ucb'` | Dynamic model selection (`fixed`, `ucb`, `ucb1`, `thompson`, or bandit object). |
@@ -609,9 +609,10 @@ when:
 
 - the runtime is missing or not running, does not use cgroup v2, or does not
   apply the memory, swap and process limits: a short probe container with
-  those limits must report them from its cgroup (rootless runtimes need the
-  memory and pids controllers delegated). A host without swap passes without
-  a swap limit, which has nothing to limit there;
+  those limits (and `--init` when `time` is unset; on Debian/Ubuntu, Podman
+  requires `catatonit` installed for `--init`) must report them from its cgroup
+  (rootless runtimes need the memory and pids controllers delegated). A host
+  without swap passes without a swap limit, which has nothing to limit there;
 - the image is not present locally, or declares a `VOLUME`, which the runtime
   would mount writable;
 - the evaluator's directory or a `ro_mounts` directory contains, at any depth,

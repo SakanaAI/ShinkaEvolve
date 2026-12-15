@@ -642,6 +642,41 @@ def test_evaluator_directory_holding_a_named_pipe_is_refused(
         JobScheduler("local_container", config)
 
 
+def test_single_file_ro_mount_checks_regular_files_and_refuses_secrets(
+    tmp_path: Path, fake_runtime: FakeRuntime
+) -> None:
+    asset = tmp_path / "weights.bin"
+    asset.write_bytes(b"1234")
+    scheduler = JobScheduler(
+        "local_container", _config(tmp_path, ro_mounts={str(asset): "/data/weights.bin"})
+    )
+    try:
+        assert scheduler._container is not None
+        assert scheduler._container.ro_mounts == ((asset.resolve(), "/data/weights.bin"),)
+    finally:
+        scheduler.shutdown()
+
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(f"OPENAI_API_KEY={SECRET}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"\.env"):
+        JobScheduler(
+            "local_container", _config(tmp_path, ro_mounts={str(dotenv): "/data/env"})
+        )
+
+
+@POSIX_ONLY
+def test_single_file_ro_mount_refuses_named_pipe(
+    tmp_path: Path, fake_runtime: FakeRuntime
+) -> None:
+    pipe = tmp_path / "stream.fifo"
+    getattr(os, "mkfifo")(pipe)
+
+    with pytest.raises(ValueError, match="not a regular file"):
+        JobScheduler(
+            "local_container", _config(tmp_path, ro_mounts={str(pipe): "/data/stream"})
+        )
+
+
 @pytest.mark.parametrize("where", ["evaluator", "ro_mount"])
 def test_a_mount_inside_a_mounted_directory_is_refused(
     tmp_path: Path,
@@ -2153,10 +2188,12 @@ def test_finish_hook_waits_for_the_exit(tmp_path: Path) -> None:
 def test_a_second_cleanup_waits_until_the_results_are_in_place(
     tmp_path: Path,
 ) -> None:
+    entered = threading.Event()
     release = threading.Event()
     collected = threading.Event()
 
     def finish() -> None:
+        entered.set()
         release.wait(timeout=30)
         collected.set()
 
@@ -2164,7 +2201,7 @@ def test_a_second_cleanup_waits_until_the_results_are_in_place(
     process.wait(timeout=60)
     first = threading.Thread(target=process.cleanup_logging)
     first.start()
-    time.sleep(0.2)  # the first cleanup is now inside the hook
+    assert entered.wait(timeout=30)  # the first cleanup is now inside the hook
     second_done = threading.Event()
 
     def second_cleanup() -> None:
@@ -2173,13 +2210,56 @@ def test_a_second_cleanup_waits_until_the_results_are_in_place(
 
     second = threading.Thread(target=second_cleanup)
     second.start()
-    time.sleep(0.2)
-
-    assert not second_done.is_set()  # it would read results not yet collected
+    assert not second_done.wait(timeout=0.1)  # it would read results not yet collected
     release.set()
     first.join(timeout=30)
     second.join(timeout=30)
     assert collected.is_set() and second_done.is_set()
+
+
+def test_async_lifecycle_collects_output_before_get_job_results(
+    tmp_path: Path, fake_runtime: FakeRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scheduler = JobScheduler("local_container", _config(tmp_path))
+    program, results = _generation(tmp_path)
+    real_build = scheduler._build_command
+
+    def fake_container_cmd(
+        exec_fname_t: str,
+        results_dir_t: str,
+        container: Optional[local_container.ContainerEvaluation] = None,
+    ) -> List[str]:
+        cmd = real_build(exec_fname_t, results_dir_t, container)
+        assert container is not None
+        assert cmd[:2] == ["/usr/bin/docker", "run"]
+        writer = (
+            "import json, pathlib; "
+            f"out = pathlib.Path({str(container.output_dir)!r}); "
+            "(out / 'metrics.json').write_text(json.dumps({'combined_score': 7.5}), encoding='utf-8'); "
+            "(out / 'correct.json').write_text(json.dumps({'correct': True, 'error': None}), encoding='utf-8')"
+        )
+        return [sys.executable, "-c", writer]
+
+    monkeypatch.setattr(scheduler, "_build_command", fake_container_cmd)
+
+    try:
+        process = scheduler.submit_async(program, results)
+        assert isinstance(process, ProcessWithLogging)
+        job = SimpleNamespace(job_id=process, start_time=time.time(), generation=3)
+        deadline = time.monotonic() + 30
+        while scheduler.check_job_status(job):
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+
+        outcome = scheduler.get_job_results(process, results)
+
+        assert outcome is not None
+        assert outcome["correct"] == {"correct": True, "error": None}
+        assert outcome["metrics"] == {"combined_score": 7.5}
+        assert _output_dirs(tmp_path) == []
+        assert scheduler._live_containers == {}
+    finally:
+        scheduler.shutdown()
 
 
 def test_hooks_run_when_the_log_threads_cannot_start(
