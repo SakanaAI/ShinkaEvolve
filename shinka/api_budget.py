@@ -11,7 +11,7 @@ from shinka.local_openai_config import parse_local_openai_model
 from shinka.pricing.catalog import ModelKind, get_catalog
 
 _T = TypeVar("_T")
-api_cost_lock = threading.Lock()
+api_cost_lock = threading.RLock()
 
 
 class APIBudgetExceeded(RuntimeError):
@@ -31,10 +31,11 @@ class ApiCostScope:
     admission_closed: Callable[[], bool] = lambda: False
 
     def acknowledge(self, cost: float) -> None:
-        if math.isclose(self.pending, cost, rel_tol=1e-12):
-            self.pending = 0.0
-        else:
-            self.pending = max(0.0, self.pending - cost)
+        with api_cost_lock:
+            if math.isclose(self.pending, cost, rel_tol=1e-12):
+                self.pending = 0.0
+            else:
+                self.pending = max(0.0, self.pending - cost)
 
     def record(self, cost: float) -> None:
         with api_cost_lock:
