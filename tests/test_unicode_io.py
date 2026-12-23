@@ -1,5 +1,6 @@
 import asyncio
 import builtins
+import json
 from pathlib import Path
 import sys
 
@@ -308,6 +309,33 @@ def test_load_result_logs_prefers_utf8_with_locale_fallback(
     logs = general_module.load_result_logs(str(tmp_path))
 
     assert logs == {"stdout_log": stdout, "stderr_log": stderr}
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "cp1252"])
+def test_load_results_prefers_utf8_with_locale_fallback(
+    monkeypatch, tmp_path: Path, encoding: str
+) -> None:
+    metrics = {"combined_score": 1.0, "text_feedback": "Größe “ok”"}
+    correct = {"correct": True, "error": "“none”"}
+    for name, data in (("metrics.json", metrics), ("correct.json", correct)):
+        text = json.dumps(data, ensure_ascii=False)
+        (tmp_path / name).write_text(text, encoding=encoding)
+
+    original_read_text = Path.read_text
+
+    def read_text_with_cp1252_default(self, encoding=None, errors=None):
+        return original_read_text(self, encoding=encoding or "cp1252", errors=errors)
+
+    monkeypatch.setattr(Path, "read_text", read_text_with_cp1252_default)
+    monkeypatch.setattr(
+        general_module, "open", _open_with_cp1252_default, raising=False
+    )
+
+    results = general_module.load_results(str(tmp_path))
+
+    assert "evaluation_error" not in results
+    assert results["metrics"] == metrics
+    assert results["correct"] == correct
 
 
 def test_local_evaluator_captures_utf8_logs_under_cp1252(
