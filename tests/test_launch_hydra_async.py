@@ -57,7 +57,7 @@ def test_default_launch_config_uses_neutral_shared_defaults():
     assert cfg.evo_config.num_generations == 50
     assert cfg.evo_config.max_patch_attempts == 1
     assert cfg.evo_config.llm_models == [
-        "gpt-5-mini",
+        "gpt-6.1-terra",
         "gemini-3-flash-preview",
         "gemini-3.1-pro-preview",
         "gpt-5.4",

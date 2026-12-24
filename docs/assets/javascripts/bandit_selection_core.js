@@ -1,6 +1,6 @@
 (function () {
   const MODELS = [
-    { name: "gpt-5-mini", color: "#e07a5f" },
+    { name: "gpt-6.1-terra", color: "#e07a5f" },
     { name: "gemini-3-flash-preview", color: "#3d8c95" },
     { name: "gemini-3.1-pro-preview", color: "#5d4fa1" },
     { name: "gpt-5.4", color: "#d4a017" }

@@ -35,7 +35,7 @@ Concurrency is configured on `ShinkaEvolveRunner`, not on `EvolutionConfig`.
 | `max_patch_attempts` | `int` | `1` | Max attempts to produce a syntactically valid patch. |
 | `job_type` | `str` | `'local'` | Job backend: `local`, `local_container`, `slurm_docker`, `slurm_conda`. |
 | `language` | `str` | `'python'` | Language tag for prompts + file handling. |
-| `llm_models` | `List[str]` | `['gpt-5-mini', 'gemini-3-flash-preview', 'gemini-3.1-pro-preview', 'gpt-5.4']` | Mutation model pool. |
+| `llm_models` | `List[str]` | `['gpt-6.1-terra', 'gemini-3-flash-preview', 'gemini-3.1-pro-preview', 'gpt-5.4']` | Mutation model pool. |
 | `llm_dynamic_selection` | `Optional[Union[str, BanditBase]]` | `'ucb'` | Dynamic model selection (`fixed`, `ucb`, `ucb1`, `thompson`, or bandit object). |
 | `llm_dynamic_selection_kwargs` | `dict` | `{'cost_aware_coef': 0.5}` | kwargs forwarded to selected bandit. See [Model selection and failing models](#model-selection-and-failing-models). |
 | `llm_kwargs` | `dict` | `{'temperatures': [0.0, 0.5, 1.0], 'max_tokens': 16384}` | Sampling settings for mutation LLM calls. See [LLM sampling settings](#llm-sampling-settings-llm_kwargs). |
@@ -920,7 +920,7 @@ evo_config:
   max_patch_resamples: 3
   max_patch_attempts: 1
   llm_models:
-    - "gpt-5-mini"
+    - "gpt-6.1-terra"
     - "gemini-3-flash-preview"
     - "gemini-3.1-pro-preview"
     - "gpt-5.4"
@@ -953,9 +953,9 @@ evo_config:
   llm_models:
     - "gpt-4.1"
     - "gpt-4.1-mini"
-    - "gpt-4.1-nano"
+    - "gpt-6-luna"
     - "us.anthropic.claude-sonnet-4-6-v1:0"
-    - "o4-mini"
+    - "gpt-6.1-terra"
   llm_dynamic_selection: ucb
   llm_kwargs:
     temperatures: [0.0, 0.5, 1.0]
@@ -1226,7 +1226,7 @@ shinka_run \
   --results_dir results/circle_agent \
   --num_generations 40 \
   --max-evaluation-jobs 6 \
-  --set evo.llm_models='["gpt-5-mini","gemini-3-flash-preview"]' \
+  --set evo.llm_models='["gpt-6.1-terra","gemini-3-flash-preview"]' \
   --set evo.llm_dynamic_selection=ucb \
   --set db.num_islands=2
 ```

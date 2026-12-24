@@ -25,19 +25,19 @@ evo_config:
   max_novelty_attempts: 3
   job_type: local
   language: python  # Set to julia/cpp/cuda/rust/swift/json/json5 as needed
-  llm_models: ["gemini-3-flash-preview", "gpt-5-mini", "gpt-5-nano"]
+  llm_models: ["gemini-3-flash-preview", "gpt-6.1-terra", "gpt-6-luna"]
   llm_kwargs:
     temperatures: [0, 0.5, 1.0]
     reasoning_efforts: [min, low]
     max_tokens: 32768
   meta_rec_interval: 40
-  meta_llm_models: ["gpt-5-mini"]
+  meta_llm_models: ["gpt-6.1-terra"]
   meta_llm_kwargs:
     temperatures: [0]
     max_tokens: 16384
   embedding_model: text-embedding-3-small
   code_embed_sim_threshold: 0.99
-  novelty_llm_models: ["gpt-5-nano"]
+  novelty_llm_models: ["gpt-6-luna"]
   novelty_llm_kwargs:
     temperatures: [0]
   init_program_path: initial.py  # Match chosen language extension (e.g., initial.jl)

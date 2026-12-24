@@ -94,7 +94,7 @@ def test_shinka_run_happy_path_with_authoritative_overrides(tmp_path, monkeypatc
     assert evo_config.patch_type_probs == [0.6, 0.3, 0.1]
     assert evo_config.max_patch_attempts == 1
     assert evo_config.llm_models == [
-        "gpt-5-mini",
+        "gpt-6.1-terra",
         "gemini-3-flash-preview",
         "gemini-3.1-pro-preview",
         "gpt-5.4",
@@ -534,7 +534,7 @@ def test_dataclass_defaults_match_shared_baseline():
     assert evo_config.num_generations == 50
     assert evo_config.max_patch_attempts == 1
     assert evo_config.llm_models == [
-        "gpt-5-mini",
+        "gpt-6.1-terra",
         "gemini-3-flash-preview",
         "gemini-3.1-pro-preview",
         "gpt-5.4",

@@ -67,7 +67,7 @@ shinka_run \
   --set db.num_islands=2 \
   --set job.time=00:10:00 \
   --set job.activate_script=.venv/bin/activate \
-  --set evo.llm_models='["gpt-5-mini","gemini-3-flash-preview"]'
+  --set evo.llm_models='["gpt-6.1-terra","gemini-3-flash-preview"]'
 ```
 
 ### With YAML config
