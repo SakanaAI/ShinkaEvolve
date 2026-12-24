@@ -415,7 +415,7 @@ def plot_lineage_tree(
         norm = mcolors.Normalize(vmin=vmin, vmax=vmax)
 
         # Create colormap using proper method - viridis has good contrast with black text
-        color_map = cm_module.get_cmap("viridis")
+        color_map = plt.get_cmap("viridis")
 
         # Draw nodes with colors based on combined_score
         for node in G.nodes():
