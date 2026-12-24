@@ -14,6 +14,8 @@ OPENAI_MODELS = (
 CLAUDE_MODELS = (
     "claude-fable-5-1",
     "claude-fable-5-2",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
@@ -96,6 +98,8 @@ def test_current_claude_uses_adaptive_thinking_and_output_effort(model, effort):
     [
         ("claude-fable-5-1", {"type": "adaptive", "display": "summarized"}),
         ("claude-fable-5-2", {"type": "adaptive", "display": "summarized"}),
+        ("claude-opus-5-6", {"type": "adaptive", "display": "summarized"}),
+        ("claude-sonnet-5-6", {"type": "adaptive", "display": "summarized"}),
         ("claude-opus-5-5", {"type": "adaptive", "display": "summarized"}),
         ("claude-sonnet-5-5", {"type": "between_tools"}),
         ("claude-haiku-5-5", {"type": "disabled"}),
