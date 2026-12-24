@@ -118,6 +118,11 @@ All notable changes to `shinka-evolve` are documented in this file.
 
 ### Fixed
 
+- Decode `metrics.json` and `correct.json` as UTF-8 (with UTF-8 BOM support and
+  fallback to the host locale encoding) in `load_results` in PR #271, matching
+  evaluator logs so non-ASCII custom evaluator output loads cleanly under
+  non-UTF-8 Windows locales. Thanks to @whoashish115 for the fix and
+  regression tests.
 - Keep `WeightedIslandSampler` and `ProportionalIslandSampler` numerically
   stable on extreme finite scores in PR #264. `WeightedIslandSampler` now
   scales scores into `[0.5, 1.0]` / `[0.0, 1.0]` and multiplies by bounded

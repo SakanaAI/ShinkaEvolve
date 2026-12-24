@@ -70,8 +70,12 @@ def load_result_logs(results_dir: str) -> dict[str, str]:
 
 
 def _load_json(path: Path) -> Any:
-    with open(path, "r") as f:
-        return json.load(f)
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        # An evaluator may have written the file in the locale encoding.
+        text = path.read_text()
+    return json.loads(text)
 
 
 def _unreadable_json(path: Path, exc: Exception) -> str:
