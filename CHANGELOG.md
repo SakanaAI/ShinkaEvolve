@@ -6,6 +6,10 @@ All notable changes to `shinka-evolve` are documented in this file.
 
 ### Added
 
+- Add Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6
+  (`claude-sonnet-5-6`) with bundled pricing, adaptive thinking support,
+  Bedrock inference-profile routing, docs, and tests in PR #273. Thanks to
+  @ukirose for adding the models and tests.
 - Add `LocalContainerJobConfig` and `job_type="local_container"` (#259, PR
   #268): each local evaluation runs in its own Docker or Podman container, with
   a read-only root filesystem, no network unless `allow_network` is set, memory
@@ -118,6 +122,22 @@ All notable changes to `shinka-evolve` are documented in this file.
 
 ### Fixed
 
+- Embed all evolvable code extracted via `redact_immutable` for novelty checks
+  in `get_code_embedding_async` in PR #276, chunking and unit-normalizing
+  length-weighted averages for long evolvable regions while preserving billed
+  cost on invalid provider responses. Thanks to @ukirose for the fix and tests.
+- Draw the lineage tree on matplotlib 3.11 in PR #275 by replacing the removed
+  `matplotlib.cm.get_cmap` call with `plt.get_cmap` in `plot_lineage_tree`.
+  Thanks to @whoashish115 for the fix and regression test.
+- Keep each island's best archived program protected during crowding eviction
+  in `_update_archive_crowding` in PR #274, ensuring a strict island best
+  always wins crowding and an island's best archived score cannot drop. Thanks
+  to @ukirose for the fix and regression tests.
+- Replace retired OpenAI models (`gpt-5-mini`, `o4-mini` -> `gpt-6.1-terra`;
+  `gpt-5-nano`, `gpt-4.1-nano` -> `gpt-6-luna`) and `openrouter/deepseek/deepseek-r1`
+  across defaults, presets, examples, skills, and docs in PR #272, and add
+  offline and live `models.dev` checks against shipped retired models. Thanks
+  to @ukirose for the updates and tests.
 - Decode `metrics.json` and `correct.json` as UTF-8 (with UTF-8 BOM support and
   fallback to the host locale encoding) in `load_results` in PR #271, matching
   evaluator logs so non-ASCII custom evaluator output loads cleanly under
