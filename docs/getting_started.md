@@ -209,7 +209,7 @@ db_config = DatabaseConfig(
 
 evo_config = EvolutionConfig(
     num_generations=50,
-    llm_models=["gpt-5-mini", "gemini-3-flash-preview"],
+    llm_models=["gpt-6.1-terra", "gemini-3-flash-preview"],
     init_program_path="examples/circle_packing/initial.py",
     language="python",
     task_sys_msg="You are optimizing circle packing...",

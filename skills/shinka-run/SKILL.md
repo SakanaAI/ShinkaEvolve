@@ -68,9 +68,9 @@ shinka_run \
   --set db.num_islands=3 \
   --set job.time=00:10:00 \
   --set evo.task_sys_msg='<task-specific system message guiding search>'\
-  --set evo.llm_models='["gpt-5-mini","gpt-5-nano"]' \
-  --set evo.meta_llm_models='["gpt-5-mini"]' \
-  --set evo.prompt_llm_models='["gpt-5-mini"]' \
+  --set evo.llm_models='["gpt-6.1-terra","gpt-6-luna"]' \
+  --set evo.meta_llm_models='["gpt-6.1-terra"]' \
+  --set evo.prompt_llm_models='["gpt-6.1-terra"]' \
   --set evo.embedding_model='text-embedding-3-small' \
   # Concurrency settings for parallel sampling and evaluation
   --max-evaluation-jobs 2 \

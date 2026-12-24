@@ -13,7 +13,7 @@ db:
   num_top_k_inspirations: 1
 evo:
   max_api_costs: 1.5
-  llm_models: [gpt-5-mini]
+  llm_models: [gpt-6.1-terra]
   llm_kwargs:
     temperatures: [0.0]
     reasoning_efforts: [low]

@@ -249,7 +249,7 @@ Class defaults below come from `shinka/core/config.py` (`EvolutionConfig`). Hydr
 | `max_patch_attempts` | `1` | `int` | Max attempts to generate a valid patch |
 | `job_type` | `"local"` | `str` | Job execution type: "local", "slurm_docker", "slurm_conda" |
 | `language` | `"python"` | `str` | Programming language for evolution |
-| `llm_models` | `["gpt-5-mini", "gemini-3-flash-preview", "gemini-3.1-pro-preview", "gpt-5.4"]` | `List[str]` | List of LLM models for code generation |
+| `llm_models` | `["gpt-6.1-terra", "gemini-3-flash-preview", "gemini-3.1-pro-preview", "gpt-5.4"]` | `List[str]` | List of LLM models for code generation |
 | `llm_dynamic_selection` | `"ucb"` | `Optional[Union[str, BanditBase]]` | Dynamic model selection strategy |
 | `llm_dynamic_selection_kwargs` | `{"cost_aware_coef": 0.5}` | `dict` | Kwargs for dynamic selection |
 | `llm_kwargs` | `{"temperatures": [0.0, 0.5, 1.0], "max_tokens": 16384}` | `dict` | Sampling settings for LLM calls: `temperatures`, `max_tokens`, `reasoning_efforts`. `temperatures` does not apply to Claude models on Anthropic or Bedrock |
@@ -504,7 +504,7 @@ shinka_run \
     --set db.num_islands=2 \
     --set job.time=00:10:00 \
     --set job.activate_script=.venv/bin/activate \
-    --set evo.llm_models='["gpt-5-mini","gemini-3-flash-preview"]'
+    --set evo.llm_models='["gpt-6.1-terra","gemini-3-flash-preview"]'
 
 # Load optional YAML config (relative to --task-dir), then override via --set
 shinka_run \

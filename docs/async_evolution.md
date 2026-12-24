@@ -37,7 +37,7 @@ from shinka.database import DatabaseConfig
 
 evo_config = EvolutionConfig(
     num_generations=50,
-    llm_models=["gpt-5-mini"],
+    llm_models=["gpt-6.1-terra"],
 )
 
 runner = ShinkaEvolveRunner(

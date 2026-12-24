@@ -56,6 +56,10 @@ STALE_MODEL_REPLACEMENTS = {
     "us.anthropic.claude-sonnet-4-20250514-v1:0": (
         "us.anthropic.claude-sonnet-4-6-v1:0"
     ),
+    "gpt-5-mini": "gpt-6.1-terra",
+    "gpt-5-nano": "gpt-6-luna",
+    "o4-mini": "gpt-6.1-terra",
+    "gpt-4.1-nano": "gpt-6-luna",
 }
 
 

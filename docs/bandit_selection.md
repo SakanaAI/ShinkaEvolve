@@ -59,7 +59,7 @@ from shinka.core import EvolutionConfig
 
 
 evo_config = EvolutionConfig(
-    llm_models=["gpt-5-mini", "gemini-3.1-pro-preview", "gpt-5.4"],
+    llm_models=["gpt-6.1-terra", "gemini-3.1-pro-preview", "gpt-5.4"],
     llm_dynamic_selection="ucb",
     llm_dynamic_selection_kwargs={
         "cost_aware_coef": 0.5,
@@ -102,7 +102,7 @@ Example:
 
 ```python
 evo_config = EvolutionConfig(
-    llm_models=["gpt-5-mini", "gemini-3.1-pro-preview", "gpt-5.4"],
+    llm_models=["gpt-6.1-terra", "gemini-3.1-pro-preview", "gpt-5.4"],
     llm_dynamic_selection="ucb",
     llm_dynamic_selection_kwargs={
         "cost_aware_coef": 0.55,

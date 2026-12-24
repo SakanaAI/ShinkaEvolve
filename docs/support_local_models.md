@@ -83,7 +83,7 @@ Prefix with `openrouter/`:
 evo_config:
   llm_models:
     - openrouter/qwen/qwen3-coder
-    - openrouter/deepseek/deepseek-r1
+    - openrouter/deepseek/deepseek-v4-pro
 ```
 
 Set env var:
