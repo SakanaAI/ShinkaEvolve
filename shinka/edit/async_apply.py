@@ -4,12 +4,16 @@ Provides async versions of patch application and validation.
 """
 
 import asyncio
+from collections.abc import Sequence
 import logging
 import shutil
 import tempfile
 from typing import Tuple, Optional
 from pathlib import Path
-from .apply_diff import apply_diff_patch
+
+import numpy as np
+
+from .apply_diff import apply_diff_patch, redact_immutable
 from .apply_full import apply_full_patch
 from shinka.utils.languages import normalize_language
 from shinka.utils.wolfram import (
@@ -363,6 +367,39 @@ async def copy_file_async(src_path: str, dst_path: str) -> bool:
         return False
 
 
+def _is_valid_embedding_vector(vec: object) -> bool:
+    if isinstance(vec, np.ndarray):
+        return (
+            vec.ndim == 1 and vec.size > 0 and bool(np.issubdtype(vec.dtype, np.number))
+        )
+    if not isinstance(vec, Sequence) or isinstance(vec, (str, bytes, bytearray)):
+        return False
+    return len(vec) > 0 and all(
+        isinstance(x, (int, float, np.number)) and not isinstance(x, bool) for x in vec
+    )
+
+
+def _is_valid_embeddings(embeddings: object, expected_count: int) -> bool:
+    if isinstance(embeddings, np.ndarray):
+        if (
+            embeddings.ndim != 2
+            or embeddings.shape[0] != expected_count
+            or embeddings.shape[1] == 0
+        ):
+            return False
+        return bool(np.issubdtype(embeddings.dtype, np.number))
+    if not isinstance(embeddings, Sequence) or isinstance(
+        embeddings, (str, bytes, bytearray)
+    ):
+        return False
+    if len(embeddings) != expected_count:
+        return False
+    if not all(_is_valid_embedding_vector(e) for e in embeddings):
+        return False
+    first_len = len(embeddings[0])
+    return all(len(e) == first_len for e in embeddings)
+
+
 async def get_code_embedding_async(
     exec_fname: str, embedding_client, max_chars: int = 10000
 ) -> Tuple[Optional[list], float]:
@@ -371,35 +408,56 @@ async def get_code_embedding_async(
     Args:
         exec_fname: Path to code file
         embedding_client: Embedding client instance
-        max_chars: Maximum characters to embed
+        max_chars: Maximum characters per embedding input
 
     Returns:
         Tuple of (embedding_vector, cost)
     """
+    cost = 0.0
     try:
         # Read code file asynchronously
         code_content = await read_file_async(exec_fname)
         if not code_content:
             return None, 0.0
 
-        # Truncate if too long
-        if len(code_content) > max_chars:
-            code_content = code_content[:max_chars]
+        evolvable = redact_immutable(code_content, no_state=True)
+        code = evolvable.strip() or code_content.strip()
+        if not code:
+            return None, 0.0
+
+        parts = [
+            chunk
+            for chunk in (
+                code[i : i + max_chars] for i in range(0, len(code), max_chars)
+            )
+            if chunk.strip()
+        ]
+        if not parts:
+            return None, 0.0
 
         # Generate embedding in thread pool
         loop = asyncio.get_event_loop()
 
         if hasattr(embedding_client, "embed_async"):
             # Use async embedding if available
-            embedding, cost = await embedding_client.embed_async(code_content)
+            embeddings, cost = await embedding_client.embed_async(parts)
         else:
             # Fall back to sync embedding in thread pool
-            embedding, cost = await loop.run_in_executor(
-                None, embedding_client.get_embedding, code_content
+            embeddings, cost = await loop.run_in_executor(
+                None, embedding_client.get_embedding, parts
             )
 
-        return embedding, cost
+        if not _is_valid_embeddings(embeddings, len(parts)):
+            return None, cost
+        if len(parts) == 1:
+            return [float(x) for x in embeddings[0]], cost
+        lengths = [len(part) for part in parts]
+        avg = np.average(embeddings, axis=0, weights=lengths)
+        norm = float(np.linalg.norm(avg))
+        if norm > 0:
+            avg = avg / norm
+        return avg.tolist(), cost
 
     except Exception as e:
         logger.error(f"Error generating code embedding for {exec_fname}: {e}")
-        return None, 0.0
+        return None, cost
