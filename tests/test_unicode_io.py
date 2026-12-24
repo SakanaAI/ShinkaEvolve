@@ -311,7 +311,7 @@ def test_load_result_logs_prefers_utf8_with_locale_fallback(
     assert logs == {"stdout_log": stdout, "stderr_log": stderr}
 
 
-@pytest.mark.parametrize("encoding", ["utf-8", "cp1252"])
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "cp1252"])
 def test_load_results_prefers_utf8_with_locale_fallback(
     monkeypatch, tmp_path: Path, encoding: str
 ) -> None:
