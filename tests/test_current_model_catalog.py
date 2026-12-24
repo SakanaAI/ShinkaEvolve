@@ -20,6 +20,8 @@ CURRENT_MODELS = [
     ("openai", "gpt-6-luna", 0.1, 0.5, False),
     ("anthropic", "claude-fable-5-1", 10.0, 50.0, True),
     ("anthropic", "claude-fable-5-2", 8.0, 40.0, True),
+    ("anthropic", "claude-opus-5-6", 4.0, 20.0, True),
+    ("anthropic", "claude-sonnet-5-6", 2.0, 10.0, True),
     ("anthropic", "claude-opus-5-5", 4.0, 20.0, True),
     ("anthropic", "claude-sonnet-5-5", 2.0, 10.0, False),
     ("anthropic", "claude-haiku-5-5", 0.1, 0.5, False),
@@ -100,6 +102,8 @@ def test_current_models_charge_context_tier_only_above_threshold(
         ("openai", "gpt-6.1-sol"),
         ("anthropic", "claude-fable-5-1"),
         ("anthropic", "claude-fable-5-2"),
+        ("anthropic", "claude-opus-5-6"),
+        ("anthropic", "claude-sonnet-5-6"),
         ("anthropic", "claude-opus-5-5"),
     ],
 )

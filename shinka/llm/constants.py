@@ -57,7 +57,9 @@ CLAUDE_ADAPTIVE_MODELS = frozenset(
         "claude-fable-5-1",
         "claude-fable-5-2",
         "claude-opus-5-5",
+        "claude-opus-5-6",
         "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         "claude-haiku-5-5",
     }
 )
