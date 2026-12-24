@@ -68,13 +68,13 @@ def test_container_launcher_runs_live_against_docker_and_podman() -> None:
     assert "permissions:\n      contents: read" in job
     assert 'runtime: ["docker", "podman"]' in job
     assert "SHINKA_CONTAINER_LIVE_RUNTIME: ${{ matrix.runtime }}" in job
-    assert (
-        "SHINKA_CONTAINER_LIVE_IMAGE: public.ecr.aws/docker/library/python:3.12-slim"
-        in job
-    )
+    assert "mirror.gcr.io/library/python:3.12-slim" in job
+    assert "public.ecr.aws/docker/library/python:3.12-slim" in job
+    assert "docker.io/library/python:3.12-slim" in job
+    assert 'echo "SHINKA_CONTAINER_LIVE_IMAGE=$PULLED_IMAGE" >> "$GITHUB_ENV"' in job
     assert "SHINKA_CONTAINER_LIVE_TASK_IMAGE: localhost/shinka-task:ci" in job
     assert "uv export --locked --no-dev --no-emit-project --no-hashes" in job
     assert "--no-deps /src" in job
-    assert '${{ matrix.runtime }} pull "$SHINKA_CONTAINER_LIVE_IMAGE"' in job
+    assert '${{ matrix.runtime }} pull "$candidate"' in job
     assert '${{ matrix.runtime }} build -t "$SHINKA_CONTAINER_LIVE_TASK_IMAGE"' in job
     assert "uv run pytest -q -rA -s tests/test_local_container_live.py" in job
