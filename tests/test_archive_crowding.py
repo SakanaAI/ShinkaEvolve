@@ -181,3 +181,116 @@ def test_archived_programs_without_a_score_do_not_matter(db: ProgramDatabase) ->
     _add(db, "shorter", score=8.5, lines=80, group=9, second_group=3)
 
     assert _archive_ids(db) == {f"p{i}" for i in range(10) if i != 3} | {"shorter"}
+
+
+def test_archive_size_one_keeps_best_over_shorter_and_replaces_with_higher(
+    tmp_path: Path,
+) -> None:
+    database = ProgramDatabase(
+        DatabaseConfig(
+            db_path=str(tmp_path / "size_one.sqlite"),
+            num_islands=1,
+            archive_size=1,
+            archive_selection_strategy="crowding",
+            # Weight loc higher than combined_score so a shorter worse program
+            # would win _is_better if island-best protection did not guard it.
+            archive_criteria={"combined_score": 1.0, "loc": -2.0},
+        )
+    )
+    try:
+        _add(database, "incumbent", score=5.0, lines=120, group=0)
+
+        _add(database, "shorter_worse", score=4.0, lines=20, group=0)
+        assert _archive_ids(database) == {"incumbent"}
+
+        _add(database, "longer_better", score=6.0, lines=200, group=0)
+        assert _archive_ids(database) == {"longer_better"}
+    finally:
+        database.close()
+
+
+def test_tied_island_bests_allow_replacing_one_then_protect_the_remaining_one(
+    db: ProgramDatabase,
+) -> None:
+    for i in range(ARCHIVE_SIZE - 2):
+        _add(db, f"p{i}", score=i, lines=100, group=i)
+    _add(db, "p8", score=9, lines=120, group=8)
+    _add(db, "p9", score=9, lines=120, group=9)
+
+    _add(db, "shorter_1", score=8.5, lines=80, group=9, second_group=3)
+    assert _archive_ids(db) == {f"p{i}" for i in range(9)} | {"shorter_1"}
+
+    _add(db, "shorter_2", score=8.5, lines=80, group=8, second_group=3)
+    assert _archive_ids(db) == (
+        {f"p{i}" for i in range(9) if i != 3} | {"shorter_1", "shorter_2"}
+    )
+
+
+def test_program_losing_to_lowest_ranked_fallback_stays_out(
+    db: ProgramDatabase,
+) -> None:
+    _fill(db, lines_of_best=120)
+    _add(db, "shortest", score=8.5, lines=60, group=8)
+    # Give p0..p7 their own islands so only "shortest" is unprotected on island 0.
+    db.conn.execute(
+        "UPDATE programs SET island_idx = CAST(combined_score AS INTEGER) + 1 "
+        "WHERE combined_score < 8"
+    )
+    db.conn.execute("UPDATE programs SET embedding = '[]' WHERE id != 'p9'")
+    db.conn.commit()
+    before = _archive_ids(db)
+
+    _add(db, "shorter", score=8.0, lines=80, group=9, parent="p9")
+
+    assert _archive_ids(db) == before
+
+
+def test_global_best_from_unrepresented_island_enters_when_archive_smaller_than_islands(
+    tmp_path: Path,
+) -> None:
+    database = ProgramDatabase(
+        DatabaseConfig(
+            db_path=str(tmp_path / "small_archive.sqlite"),
+            num_islands=3,
+            archive_size=2,
+            archive_selection_strategy="crowding",
+            archive_criteria={"combined_score": 1.0, "loc": -0.3},
+        )
+    )
+    try:
+        _add(database, "seed", score=1.0, lines=100, group=0)
+        database.cursor.execute("SELECT id, island_idx FROM programs")
+        seeds = {row["island_idx"]: row["id"] for row in database.cursor.fetchall()}
+        # Initial island copying inserts every seed copy into archive regardless of
+        # archive_size; trim island 2's seed so the archive is full at size 2 with
+        # islands 0 and 1 represented and island 2 unrepresented.
+        database.conn.execute("DELETE FROM archive WHERE program_id = ?", (seeds[2],))
+        database.conn.commit()
+
+        _add(database, "island0_best", score=5.0, lines=100, group=0, parent=seeds[0])
+        _add(database, "island1_best", score=8.0, lines=100, group=1, parent=seeds[1])
+        assert _archive_ids(database) == {"island0_best", "island1_best"}
+
+        # A non-global best from island 2 cannot evict protected island bests.
+        _add(
+            database,
+            "island2_mid",
+            score=6.0,
+            lines=80,
+            group=1,
+            parent=seeds[2],
+        )
+        assert _archive_ids(database) == {"island0_best", "island1_best"}
+
+        # A new global best from island 2 replaces the lowest-ranked archived program.
+        _add(
+            database,
+            "island2_global_best",
+            score=10.0,
+            lines=120,
+            group=1,
+            parent=seeds[2],
+        )
+        assert _archive_ids(database) == {"island1_best", "island2_global_best"}
+    finally:
+        database.close()

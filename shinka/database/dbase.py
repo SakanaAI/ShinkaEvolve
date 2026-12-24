@@ -2723,42 +2723,25 @@ class ProgramDatabase:
 
         return programs
 
-    def _find_most_similar_in_archive(
-        self, embedding: List[float], excluded_ids: Collection[str] = ()
+    def _find_most_similar_in_candidates(
+        self,
+        embedding: List[float],
+        candidates: Collection[Program],
+        excluded_ids: Collection[str] = (),
     ) -> Optional[Program]:
-        """
-        Find the most similar program in the archive by embedding cosine similarity.
-        Used for crowding-based archive selection.
-
-        Args:
-            embedding: The embedding vector to compare against
-            excluded_ids: IDs of programs to skip
-
-        Returns:
-            The most similar program, or None if no valid comparisons possible
-        """
-        if not embedding or not self.cursor:
+        """Find the most similar program in candidates by embedding cosine similarity."""
+        if not embedding or not candidates:
             return None
 
-        self.cursor.execute(
-            "SELECT p.* FROM programs p JOIN archive a ON p.id = a.program_id"
-        )
-        rows = self.cursor.fetchall()
-
-        if not rows:
+        embedding_arr = np.array(embedding)
+        embedding_norm = np.linalg.norm(embedding_arr)
+        if embedding_norm < 1e-8:
             return None
 
         best_similarity = -float("inf")
         most_similar = None
 
-        embedding_arr = np.array(embedding)
-        embedding_norm = np.linalg.norm(embedding_arr)
-
-        if embedding_norm < 1e-8:
-            return None
-
-        for row in rows:
-            prog = self._program_from_row(row)
+        for prog in candidates:
             if not prog or not prog.embedding or prog.id in excluded_ids:
                 continue
 
@@ -2778,6 +2761,27 @@ class ProgramDatabase:
                 most_similar = prog
 
         return most_similar
+
+    def _find_most_similar_in_archive(
+        self, embedding: List[float], excluded_ids: Collection[str] = ()
+    ) -> Optional[Program]:
+        """
+        Find the most similar program in the archive by embedding cosine similarity.
+        Used for crowding-based archive selection.
+
+        Args:
+            embedding: The embedding vector to compare against
+            excluded_ids: IDs of programs to skip
+
+        Returns:
+            The most similar program, or None if no valid comparisons possible
+        """
+        if not embedding or not self.cursor:
+            return None
+
+        return self._find_most_similar_in_candidates(
+            embedding, self._get_archive_programs(), excluded_ids
+        )
 
     def _is_better(
         self,
@@ -2974,8 +2978,11 @@ class ProgramDatabase:
             )
             return self._update_archive_fitness(program)
 
-        # Find most similar program in archive
-        most_similar = self._find_most_similar_in_archive(program.embedding)
+        # Load archive once for similarity search, island-best checks, and ranking
+        archive_programs = self._get_archive_programs()
+        most_similar = self._find_most_similar_in_candidates(
+            program.embedding, archive_programs
+        )
 
         if most_similar is None:
             logger.debug(
@@ -2983,48 +2990,81 @@ class ProgramDatabase:
             )
             return self._update_archive_fitness(program)
 
-        # Get archive for ranked comparison
-        archive_programs = self._get_archive_programs()
+        island_best: Dict[Optional[int], Tuple[float, int]] = {}
+        for p in (*archive_programs, program):
+            score = p.combined_score
+            if score is None or math.isnan(score):
+                continue
+            best = island_best.get(p.island_idx)
+            if best is None or score > best[0]:
+                island_best[p.island_idx] = (score, 1)
+            elif score == best[0]:
+                island_best[p.island_idx] = (best[0], best[1] + 1)
 
         def is_sole_island_best(p: Program) -> bool:
-            return p.combined_score is not None and all(
-                other.combined_score is None or other.combined_score < p.combined_score
-                for other in [*archive_programs, program]
-                if other.island_idx == p.island_idx and other.id != p.id
-            )
+            score = p.combined_score
+            if score is None or math.isnan(score):
+                return False
+            best = island_best.get(p.island_idx)
+            return best is not None and score == best[0] and best[1] == 1
+
+        program_is_sole_best = is_sole_island_best(program)
 
         def beats(p: Program) -> bool:
-            return is_sole_island_best(program) or self._is_better(
-                program, p, archive_programs
-            )
+            return program_is_sole_best or self._is_better(program, p, archive_programs)
 
-        if is_sole_island_best(most_similar) and beats(most_similar):
+        if not beats(most_similar):
+            return
+
+        if is_sole_island_best(most_similar):
             # An island's best stays, so compete with the next most similar program
             protected_ids = {p.id for p in archive_programs if is_sole_island_best(p)}
-            most_similar = self._find_most_similar_in_archive(
-                program.embedding, protected_ids
+            most_similar = self._find_most_similar_in_candidates(
+                program.embedding, archive_programs, protected_ids
             ) or min(
                 (p for p in archive_programs if p.id not in protected_ids),
                 key=lambda p: self._compute_archive_score_ranked(p, archive_programs),
                 default=None,
             )
+            if most_similar is None:
+                # archive_size < active islands: allow a new global best to replace
+                # the lowest-ranked archived program instead of being dropped.
+                p_score = program.combined_score
+                if (
+                    p_score is not None
+                    and math.isfinite(p_score)
+                    and all(
+                        p_score > p.combined_score
+                        for p in archive_programs
+                        if p.combined_score is not None
+                        and not math.isnan(p.combined_score)
+                    )
+                ):
+                    most_similar = min(
+                        archive_programs,
+                        key=lambda p: self._compute_archive_score_ranked(
+                            p, archive_programs
+                        ),
+                    )
+                else:
+                    return
+            if not beats(most_similar):
+                return
 
-        # Only replace if better than the similar program (niching)
-        if most_similar and beats(most_similar):
-            self.cursor.execute(
-                "DELETE FROM archive WHERE program_id = ?",
-                (most_similar.id,),
-            )
-            self.cursor.execute(
-                "INSERT INTO archive (program_id) VALUES (?)", (program.id,)
-            )
+        self.cursor.execute(
+            "DELETE FROM archive WHERE program_id = ?",
+            (most_similar.id,),
+        )
+        self.cursor.execute(
+            "INSERT INTO archive (program_id) VALUES (?)", (program.id,)
+        )
 
-            p_score = program.combined_score or 0.0
-            s_score = most_similar.combined_score or 0.0
-            logger.info(
-                f"Program {program.id} (score={p_score:.4f}) replaced similar program "
-                f"{most_similar.id} (score={s_score:.4f}) in archive [crowding]."
-            )
+        p_score = program.combined_score or 0.0
+        s_score = most_similar.combined_score or 0.0
+        logger.info(
+            f"Program {program.id} (score={p_score:.4f}) replaced similar program "
+            f"{most_similar.id} (score={s_score:.4f}) in archive [crowding]."
+        )
 
     @db_retry()
     def _update_best_program(self, program: Program) -> None:
