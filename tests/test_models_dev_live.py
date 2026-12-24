@@ -37,10 +37,15 @@ def _shipped_models() -> set[str]:
     for name in COPIED_BY_USERS:
         root = ROOT / name
         for path in [root] if root.is_file() else root.rglob("*"):
-            if path.suffix in {".ipynb", ".md", ".py", ".yaml"}:
+            if name == "examples" and any(
+                part.startswith("results") for part in path.relative_to(root).parts
+            ):
+                continue
+            if path.is_file() and path.suffix in {".ipynb", ".md", ".py", ".yaml"}:
                 text = path.read_text(encoding="utf-8")
                 for inline, items in INLINE_OR_YAML_LIST.findall(text):
-                    models.update(MODEL_NAME.findall(inline + items))
+                    block = re.sub(r"#.*", "", inline + items)
+                    models.update(MODEL_NAME.findall(block))
     return models
 
 
@@ -49,7 +54,9 @@ def test_shipped_models_are_still_offered() -> None:
     live_catalog = catalog_from_models_dev_payload(
         load_models_dev_payload(MODELS_DEV_API_URL), include_bundled=False
     )
-    offered = {entry.model_name for entry in live_catalog.entries}
+    offered = {
+        entry.model_name for entry in live_catalog.entries if entry.kind == "llm"
+    }
     hosted = {
         model
         for model in _shipped_models()
@@ -67,7 +74,7 @@ def test_live_models_dev_catalog_prices_representative_models(tmp_path: Path) ->
 
     assert snapshot.source == "live"
     for model_name in (
-        "gpt-5-mini",
+        "gpt-6.1-terra",
         "gemini-3-flash-preview",
         "claude-sonnet-4-6",
         "deepseek-chat",
