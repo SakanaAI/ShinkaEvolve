@@ -1,10 +1,62 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
 
-from shinka.pricing.catalog import PricingConfig, PricingMode, refresh_model_catalog
+from shinka.defaults import default_llm_models
+from shinka.pricing.catalog import (
+    PricingConfig,
+    PricingMode,
+    catalog_from_models_dev_payload,
+    refresh_model_catalog,
+)
+from shinka.tools.pricing.generate_csvs import (
+    MODELS_DEV_API_URL,
+    load_models_dev_payload,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+COPIED_BY_USERS = (
+    "README.md",
+    "docs",
+    "examples",
+    "shinka/cli",
+    "shinka/configs",
+    "skills",
+)
+INLINE_OR_YAML_LIST = re.compile(
+    r"llm_models[^\w\[\n]*(?:\[([^\]]*)\]|\n((?:\s*- [\"\w./:@?=-]+\n)+))"
+)
+MODEL_NAME = re.compile(r"[a-z][\w./:@?=-]+")
+
+
+def _shipped_models() -> set[str]:
+    models = set(default_llm_models())
+    for name in COPIED_BY_USERS:
+        root = ROOT / name
+        for path in [root] if root.is_file() else root.rglob("*"):
+            if path.suffix in {".ipynb", ".md", ".py", ".yaml"}:
+                text = path.read_text(encoding="utf-8")
+                for inline, items in INLINE_OR_YAML_LIST.findall(text):
+                    models.update(MODEL_NAME.findall(inline + items))
+    return models
+
+
+@pytest.mark.models_dev_live
+def test_shipped_models_are_still_offered() -> None:
+    live_catalog = catalog_from_models_dev_payload(
+        load_models_dev_payload(MODELS_DEV_API_URL), include_bundled=False
+    )
+    offered = {entry.model_name for entry in live_catalog.entries}
+    hosted = {
+        model
+        for model in _shipped_models()
+        if not model.startswith(("azure-", "headless/", "local/"))
+    }
+
+    assert hosted - offered == set()
 
 
 @pytest.mark.models_dev_live
