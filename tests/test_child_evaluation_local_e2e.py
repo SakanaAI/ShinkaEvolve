@@ -57,6 +57,13 @@ CASES = {
         0.0,
         "exited with status 3",
     ),
+    "killed-before-results": (
+        "import signal; os.kill(os.getpid(), signal.SIGKILL)",
+        False,
+        0.0,
+        "exited with status -9",
+    ),
+    "exit-before-results": ("sys.exit()", False, 0.0, "exited with status 0"),
     "infinite-score": (
         """
         (results / 'metrics.json').write_text('{"combined_score": Infinity}')
