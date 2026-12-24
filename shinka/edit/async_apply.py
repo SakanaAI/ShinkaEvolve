@@ -9,7 +9,10 @@ import shutil
 import tempfile
 from typing import Tuple, Optional
 from pathlib import Path
-from .apply_diff import apply_diff_patch
+
+import numpy as np
+
+from .apply_diff import apply_diff_patch, redact_immutable
 from .apply_full import apply_full_patch
 from shinka.utils.languages import normalize_language
 from shinka.utils.wolfram import (
@@ -371,7 +374,7 @@ async def get_code_embedding_async(
     Args:
         exec_fname: Path to code file
         embedding_client: Embedding client instance
-        max_chars: Maximum characters to embed
+        max_chars: Maximum characters per embedding input
 
     Returns:
         Tuple of (embedding_vector, cost)
@@ -382,23 +385,26 @@ async def get_code_embedding_async(
         if not code_content:
             return None, 0.0
 
-        # Truncate if too long
-        if len(code_content) > max_chars:
-            code_content = code_content[:max_chars]
+        evolvable = redact_immutable(code_content, no_state=True)
+        code = evolvable if evolvable.strip() else code_content
+        parts = [code[i : i + max_chars] for i in range(0, len(code), max_chars)]
 
         # Generate embedding in thread pool
         loop = asyncio.get_event_loop()
 
         if hasattr(embedding_client, "embed_async"):
             # Use async embedding if available
-            embedding, cost = await embedding_client.embed_async(code_content)
+            embeddings, cost = await embedding_client.embed_async(parts)
         else:
             # Fall back to sync embedding in thread pool
-            embedding, cost = await loop.run_in_executor(
-                None, embedding_client.get_embedding, code_content
+            embeddings, cost = await loop.run_in_executor(
+                None, embedding_client.get_embedding, parts
             )
 
-        return embedding, cost
+        if not all(embeddings):
+            return None, cost
+        lengths = [len(part) for part in parts]
+        return np.average(embeddings, axis=0, weights=lengths).tolist(), cost
 
     except Exception as e:
         logger.error(f"Error generating code embedding for {exec_fname}: {e}")
