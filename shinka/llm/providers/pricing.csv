@@ -1,6 +1,8 @@
 model_name,provider,input_price,output_price,input_price_tier2,output_price_tier2,tier_threshold,is_reasoning,think_temp_fixed,requires_reasoning
 claude-fable-5-2,anthropic,8.0,40.0,,,,True,1,1
 claude-fable-5-1,anthropic,10.0,50.0,,,,True,1,1
+claude-opus-5-6,anthropic,4.0,20.0,,,,True,1,1
+claude-sonnet-5-6,anthropic,2.0,10.0,,,,True,1,1
 claude-opus-5-5,anthropic,4.0,20.0,,,,True,1,1
 claude-sonnet-5-5,anthropic,2.0,10.0,,,,True,1,0
 claude-haiku-5-5,anthropic,0.1,0.5,0.5,2.5,100000,True,1,0

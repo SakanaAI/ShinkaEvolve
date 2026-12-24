@@ -108,6 +108,16 @@
       "requires_reasoning": true
     },
     {
+      "provider": "anthropic",
+      "model_name": "claude-opus-5-6",
+      "requires_reasoning": true
+    },
+    {
+      "provider": "anthropic",
+      "model_name": "claude-sonnet-5-6",
+      "requires_reasoning": true
+    },
+    {
       "provider": "google",
       "model_name": "gemini-3.7-flash",
       "input_price": 0.75,
