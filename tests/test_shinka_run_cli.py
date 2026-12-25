@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -74,6 +75,8 @@ def test_shinka_run_happy_path_with_authoritative_overrides(tmp_path, monkeypatc
             "db.num_islands=2",
             "--set",
             "job.time=00:03:00",
+            "--set",
+            "job.eval_program_path=should_not_win",
         ]
     )
 
@@ -119,6 +122,49 @@ def test_shinka_run_happy_path_with_authoritative_overrides(tmp_path, monkeypatc
     assert not hasattr(evo_config, "max_db_workers")
     assert "def run" in init_program_str
     assert "def main" in evaluate_str
+    assert job_config.eval_program_path == str(task_dir.resolve() / "evaluate.py")
+
+
+def test_evaluator_can_use_files_next_to_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHINKA_PRICING_MODE", "offline")
+    monkeypatch.setenv("SHINKA_CACHE_DIR", str(tmp_path))
+    task_dir = _make_task_dir(tmp_path)
+    results_dir = tmp_path / "results"
+    (task_dir / "helper.py").write_text("DATA = 'data.json'\n", encoding="utf-8")
+    (task_dir / "data.json").write_text('{"combined_score": 3.0}', encoding="utf-8")
+    (task_dir / "evaluate.py").write_text(
+        "import argparse, json, pathlib\n"
+        "from helper import DATA\n"
+        "parser = argparse.ArgumentParser()\n"
+        "parser.add_argument('--program_path')\n"
+        "parser.add_argument('--results_dir')\n"
+        "results = pathlib.Path(parser.parse_args().results_dir)\n"
+        "metrics = pathlib.Path(__file__).with_name(DATA).read_text()\n"
+        "(results / 'metrics.json').write_text(metrics)\n"
+        "(results / 'correct.json').write_text(json.dumps({'correct': True}))\n",
+        encoding="utf-8",
+    )
+
+    cli_run.main(
+        [
+            "--task-dir",
+            str(task_dir),
+            "--results_dir",
+            str(results_dir),
+            "--num_generations",
+            "1",
+            "--no-verbose",
+            "--set",
+            'evo.llm_models=["local/unused@http://localhost:1/v1"]',
+            "--set",
+            "evo.embedding_model=null",
+        ]
+    )
+
+    with sqlite3.connect(results_dir / "programs.sqlite") as db:
+        seed = db.execute("SELECT DISTINCT correct, combined_score FROM programs")
+        assert seed.fetchall() == [(1, 3.0)]
+    assert (results_dir / "evaluate.py").is_file()  # the copy stays as a record
 
 
 @pytest.mark.parametrize("extension", [".f90", ".f95", ".f03", ".f08"])
@@ -521,6 +567,28 @@ def test_shinka_run_requires_evaluate_file(tmp_path):
             ]
         )
     assert exc_info.value.code == 2
+
+
+@pytest.mark.parametrize("content", ["", " \n\t\n"])
+def test_shinka_run_refuses_an_empty_evaluate_file(
+    tmp_path, monkeypatch, capsys, content
+):
+    task_dir = _make_task_dir(tmp_path)
+    (task_dir / "evaluate.py").write_text(content, encoding="utf-8")
+    monkeypatch.setattr(cli_run, "ShinkaEvolveRunner", _DummyRunner)
+    with pytest.raises(SystemExit) as exc_info:
+        cli_run.main(
+            [
+                "--task-dir",
+                str(task_dir),
+                "--results_dir",
+                str(tmp_path / "results"),
+                "--num_generations",
+                "5",
+            ]
+        )
+    assert exc_info.value.code == 2
+    assert "evaluate.py is empty" in capsys.readouterr().err
 
 
 def test_dataclass_defaults_match_shared_baseline():
