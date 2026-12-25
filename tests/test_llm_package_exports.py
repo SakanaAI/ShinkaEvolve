@@ -5,7 +5,9 @@ import importlib
 import pytest
 
 
-@pytest.mark.parametrize("package_name", ["shinka.llm", "shinka.embed"])
+@pytest.mark.parametrize(
+    "package_name", ["shinka.core", "shinka.embed", "shinka.llm", "shinka.utils"]
+)
 def test_star_import_resolves_every_exported_name(package_name):
     package = importlib.import_module(package_name)
 
