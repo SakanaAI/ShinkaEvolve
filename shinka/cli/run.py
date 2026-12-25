@@ -488,6 +488,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         job_config = LocalJobConfig(**job_values)
 
         init_program_str = initial_path.read_text(encoding="utf-8")
+        if not init_program_str.strip():
+            raise ValueError(f"{initial_path.name} is empty: {initial_path}")
         evaluate_str = evaluate_path.read_text(encoding="utf-8")
         if not evaluate_str.strip():
             raise ValueError(f"evaluate.py is empty: {evaluate_path}")

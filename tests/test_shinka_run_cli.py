@@ -569,12 +569,13 @@ def test_shinka_run_requires_evaluate_file(tmp_path):
     assert exc_info.value.code == 2
 
 
+@pytest.mark.parametrize("name", ["evaluate.py", "initial.py"])
 @pytest.mark.parametrize("content", ["", " \n\t\n"])
-def test_shinka_run_refuses_an_empty_evaluate_file(
-    tmp_path, monkeypatch, capsys, content
+def test_shinka_run_refuses_an_empty_task_file(
+    tmp_path, monkeypatch, capsys, name, content
 ):
     task_dir = _make_task_dir(tmp_path)
-    (task_dir / "evaluate.py").write_text(content, encoding="utf-8")
+    (task_dir / name).write_text(content, encoding="utf-8")
     monkeypatch.setattr(cli_run, "ShinkaEvolveRunner", _DummyRunner)
     with pytest.raises(SystemExit) as exc_info:
         cli_run.main(
@@ -588,7 +589,7 @@ def test_shinka_run_refuses_an_empty_evaluate_file(
             ]
         )
     assert exc_info.value.code == 2
-    assert "evaluate.py is empty" in capsys.readouterr().err
+    assert f"{name} is empty" in capsys.readouterr().err
 
 
 def test_dataclass_defaults_match_shared_baseline():
