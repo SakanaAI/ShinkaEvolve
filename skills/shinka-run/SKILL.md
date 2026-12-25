@@ -72,7 +72,6 @@ shinka_run \
   --set evo.meta_llm_models='["gpt-6.1-terra"]' \
   --set evo.prompt_llm_models='["gpt-6.1-terra"]' \
   --set evo.embedding_model='text-embedding-3-small' \
-  # Concurrency settings for parallel sampling and evaluation
   --max-evaluation-jobs 2 \
   --max-proposal-jobs 2 \
   --max-db-workers 2
@@ -91,15 +90,26 @@ Expect artifacts like run log, generation folders, and SQLite DBs.
 - Turn user feedback into a revised system prompt and pass it via `--set evo.task_sys_msg=...` in the next `shinka_run` call.
 - If the prompt is long/multiline, put it in a config file and use `--config-fname` instead of shell-escaping.
 - Unless the user explicitly wants a fresh run/fork, keep the same `--results_dir` for follow-up batches.
+- `--num_generations` and `evo.max_api_costs` are totals for the whole run, not per batch. After a batch of 40, `--num_generations 60` adds 20. A budget must cover what the run has already spent plus the new batch.
+- Repeat the options of the previous batch that should stay, such as the models, because Shinka does not reload them.
+- With `evo.evolve_prompts=true`, a continued run uses its stored prompts and ignores a new `evo.task_sys_msg`. To apply the user's feedback, run the next batch without `evo.evolve_prompts=true`.
 
 Example next-batch command with feedback-driven prompt:
 ```bash
 shinka_run \
   --task-dir <task_dir> \
   --results_dir <results_dir> \
-  --num_generations 20 \
+  --num_generations 60 \
+  --set db.num_islands=3 \
+  --set job.time=00:10:00 \
   --set evo.task_sys_msg='<new system prompt derived from user feedback>' \
-  --set db.num_islands=3
+  --set evo.llm_models='["gpt-6.1-terra","gpt-6-luna"]' \
+  --set evo.meta_llm_models='["gpt-6.1-terra"]' \
+  --set evo.prompt_llm_models='["gpt-6.1-terra"]' \
+  --set evo.embedding_model='text-embedding-3-small' \
+  --max-evaluation-jobs 2 \
+  --max-proposal-jobs 2 \
+  --max-db-workers 2
 ```
 
 ## Batch Control Policy (Required)

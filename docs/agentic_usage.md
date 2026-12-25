@@ -186,6 +186,8 @@ When using `shinka-run` skill:
 - unless user explicitly requests fully autonomous execution, ask for config confirmation between batches
 - keep `--results_dir` the same across continuation batches so prior state can reload
 - change `--results_dir` only when intentionally forking a new run
+- set `--num_generations` and `evo.max_api_costs` to totals for the whole run, not per batch: after 40 generations, `--num_generations 60` adds 20
+- repeat the options that should stay, such as the models, because Shinka does not reload them
 
 ## 8) Quick Validation Checklist
 
