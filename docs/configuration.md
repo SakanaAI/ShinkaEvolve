@@ -105,9 +105,11 @@ A fitness stored by a version that averaged over correct programs only is
 rewritten as the mean over all trials when the run opens the prompt database;
 the web UI and other read-only readers do not change it.
 
-Billed OpenAI replies count toward `max_api_costs` even when they contain no
+Billed replies count toward `max_api_costs` even when they contain no
 usable text. A reply exhausted by `max_output_tokens` stops proposal retries;
 increase `llm_kwargs.max_tokens` or lower `reasoning_efforts` before retrying.
+A local server may report a full context window the same way, so check its
+context size too.
 The async runner checks known charges before paid requests and retries,
 including embeddings, novelty checks, prompt evolution, and final meta-analysis.
 Requests already running can complete and add costs above the limit. Zero-price

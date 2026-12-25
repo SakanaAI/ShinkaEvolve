@@ -66,3 +66,17 @@ class EmptyResponseError(ValueError):
     def hit_output_limit(self) -> bool:
         # Sending the same request again would hit the same limit.
         return self.incomplete_reason == "max_output_tokens"
+
+
+def raise_if_output_limit_left_no_text(
+    provider: str, content: Optional[str], hit_limit: bool, cost_results: Dict
+) -> None:
+    """Report a billed reply that ran out of output tokens before any text."""
+    if hit_limit and not str(content or "").strip():
+        raise EmptyResponseError(
+            f"{provider} response contained no text output. "
+            "The model used the whole output budget before writing an answer; "
+            "raise max_tokens or lower the reasoning effort.",
+            incomplete_reason="max_output_tokens",
+            cost_results=cost_results,
+        )
