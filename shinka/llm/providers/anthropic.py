@@ -2,6 +2,7 @@ import backoff
 import anthropic
 from shinka.api_budget import check_provider_attempt, mark_provider_retry_wait
 from shinka.llm.constants import BACKOFF_MAX_TIME, BACKOFF_MAX_TRIES, BACKOFF_MAX_VALUE
+from .errors import raise_if_output_limit_left_no_text
 from .pricing import calculate_cost, model_exists
 from .result import QueryResult
 from .retry import fail_fast_on_permanent_status
@@ -129,6 +130,8 @@ def query_anthropic(
         }
     )
     cost_results = get_anthropic_costs(response, model)
+    hit_limit = getattr(response, "stop_reason", None) == "max_tokens"
+    raise_if_output_limit_left_no_text("Anthropic", content, hit_limit, cost_results)
     # Collect all results
     result = QueryResult(
         content=content,
@@ -204,6 +207,8 @@ async def query_anthropic_async(
         }
     )
     cost_results = get_anthropic_costs(response, model)
+    hit_limit = getattr(response, "stop_reason", None) == "max_tokens"
+    raise_if_output_limit_left_no_text("Anthropic", content, hit_limit, cost_results)
     result = QueryResult(
         content=content,
         msg=msg,
