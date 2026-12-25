@@ -34,7 +34,6 @@ PATCH_PATTERN = re.compile(
 )
 # The first line of a block, even if it is misspelled or the reply ends in it.
 SEARCH_HEADER = re.compile(r"^[^\S\n]*<{5}(?:<*\s*SEARCH\b|[^\n]*\Z)", re.MULTILINE)
-REPLACE_FOOTER = re.compile(r"^[^\S\n]*>{7}[^\S\n]*REPLACE[^\S\n]*$", re.MULTILINE)
 
 
 EVOLVE_START = re.compile(
@@ -401,7 +400,7 @@ def _reject_marker_only_search(patch_text: str, original: str) -> None:
 
 
 def _reject_unfinished_blocks(patch_text: str, original: str) -> None:
-    """Raise when a marker line belongs to no block that PATCH_PATTERN can read.
+    """Raise when a SEARCH line belongs to no block that PATCH_PATTERN can read.
 
     Such a line is left when the complete blocks are taken out. Their REPLACE
     text stays, because a block without its last line takes over the next one.
@@ -410,9 +409,7 @@ def _reject_unfinished_blocks(patch_text: str, original: str) -> None:
     """
     replace_text = "" if SEARCH_HEADER.search(original) else r"\n\2\n"
     rest, complete = PATCH_PATTERN.subn(replace_text, patch_text)
-    unfinished = max(
-        len(SEARCH_HEADER.findall(rest)), len(REPLACE_FOOTER.findall(rest))
-    )
+    unfinished = len(SEARCH_HEADER.findall(rest))
     if unfinished:
         raise PatchError(
             f"No changes applied: only {complete} of {complete + unfinished} "

@@ -37,7 +37,6 @@ HALF_EDITS = {
     "ends in the SEARCH text": CALL_HELPER + "  <<<<<<< SEARCH\nlimit",
     "ends in the REPLACE text": CALL_HELPER + ADD_HELPER[:-20],
     "ends in the REPLACE line": CALL_HELPER + ADD_HELPER[:-1],
-    "no SEARCH line": CALL_HELPER + ADD_HELPER.replace("<<<<<<< SEARCH\n", ""),
     "no separator": CALL_HELPER + ADD_HELPER.replace("=======\n", ""),
     "no REPLACE line": UNCLOSED + ADD_HELPER,
     "tag on the first line": f"<DIFF>{CALL_HELPER}{ADD_HELPER[:-1]}",
@@ -50,6 +49,9 @@ HALF_EDITS = {
 }
 
 COMPLETE_EDITS = {
+    "new text and last line sent twice": CALL_HELPER
+    + CALL_HELPER[CALL_HELPER.index("=======") :]
+    + ADD_HELPER,
     "sentence that ends in SEARCH": f"{CALL_HELPER}{ADD_HELPER}\nUse <<<<<<< SEARCH\n",
     "conflict marker as the last line": CALL_HELPER
     + ADD_HELPER.replace("\n>>>>>>>", "\n\n\nCONFLICT = '''\n<<<<<<< HEAD\n>>>>>>>"),
