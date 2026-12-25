@@ -140,9 +140,9 @@ class PromptSampler:
             # Randomly sample from different full rewrite variants
             full_variant_idx = np.random.randint(0, len(FULL_SYS_FORMATS))
             selected_format = FULL_SYS_FORMATS[full_variant_idx]
-            sys_msg += selected_format
+            sys_msg += selected_format.format(language=self.language)
         elif patch_type == "cross":
-            sys_msg += CROSS_SYS_FORMAT
+            sys_msg += CROSS_SYS_FORMAT.format(language=self.language)
 
         # Build sorted inspiration context (combines archive + top-k)
         sorted_inspirations = self.context_builder.build_context(

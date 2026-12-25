@@ -91,7 +91,8 @@ def get_code_fence_languages(language: str) -> tuple[str, ...]:
     canonical = normalize_language(language)
     requested_tag = language.strip().lower()
     ordered_tags = [requested_tag]
-    for tag in _LANGUAGE_FENCE_TAGS[canonical]:
+    # Prompts show the language as configured, so "Go" has to work as a tag too.
+    for tag in (*_LANGUAGE_FENCE_TAGS[canonical], language):
         if tag not in ordered_tags:
             ordered_tags.append(tag)
     return tuple(ordered_tags)
