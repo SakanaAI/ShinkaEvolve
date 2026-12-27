@@ -47,6 +47,10 @@ cluster/database/evolution/task settings.
 Direct task launcher for async evolution. Expects a task directory containing
 `evaluate.py` and `initial.<ext>`.
 
+`evaluate.py` runs in place: it can import modules next to it and open files
+through `Path(__file__).parent`. Its working directory is the one you start
+`shinka_run` in.
+
 ### Minimal run
 
 ```bash

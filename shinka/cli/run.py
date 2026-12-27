@@ -488,7 +488,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         job_config = LocalJobConfig(**job_values)
 
         init_program_str = initial_path.read_text(encoding="utf-8")
+        if not init_program_str.strip():
+            raise ValueError(f"{initial_path.name} is empty: {initial_path}")
         evaluate_str = evaluate_path.read_text(encoding="utf-8")
+        if not evaluate_str.strip():
+            raise ValueError(f"evaluate.py is empty: {evaluate_path}")
 
         runner = _build_runner(
             args=args,
@@ -498,6 +502,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             init_program_str=init_program_str,
             evaluate_str=evaluate_str,
         )
+        # The runner set this to its copy in results_dir. Run the original instead,
+        # next to the files it needs.
+        job_config.eval_program_path = str(evaluate_path)
     except Exception as exc:  # noqa: BLE001
         parser.error(str(exc))
 
