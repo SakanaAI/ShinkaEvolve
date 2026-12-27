@@ -382,10 +382,17 @@ class EmbeddingClient:
         """
         from sklearn.mixture import GaussianMixture
 
-        # Perform GMM clustering on the PCA-reduced embeddings
+        # Each cluster has a covariance matrix of dimensions x dimensions. Fewer
+        # programs than dimensions lie in a smaller subspace, and coordinates in
+        # it keep their distances. Only rounding and the stopping tolerance of
+        # k-means change.
+        points = np.asarray(embeddings, dtype=np.float64)
+        if points.ndim == 2 and points.shape[0] < points.shape[1]:
+            points = np.linalg.qr(points.T, mode="r").T
+
         gmm = GaussianMixture(n_components=num_clusters, random_state=42)
-        gmm.fit(embeddings)
-        clusters = gmm.predict(embeddings)
+        gmm.fit(points)
+        clusters = gmm.predict(points)
 
         # Optionally display detailed cluster information
         if verbose:
