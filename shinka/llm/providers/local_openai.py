@@ -4,6 +4,7 @@ import openai
 from shinka.api_budget import check_provider_attempt, mark_provider_retry_wait
 from shinka.llm.constants import BACKOFF_MAX_TIME, BACKOFF_MAX_TRIES, BACKOFF_MAX_VALUE
 
+from .errors import raise_if_output_limit_left_no_text
 from .pricing import calculate_cost, model_exists
 from .result import QueryResult
 from .retry import fail_fast_on_permanent_status
@@ -42,6 +43,19 @@ def _extract_usage(response) -> tuple[int, int, int]:
     if completion_details is not None:
         thinking_tokens = int(getattr(completion_details, "reasoning_tokens", 0) or 0)
     return in_tokens, all_out_tokens, thinking_tokens
+
+
+def get_local_openai_costs(response, model) -> dict:
+    in_tokens, all_out_tokens, thinking_tokens = _extract_usage(response)
+    input_cost, output_cost = _extract_costs(model, in_tokens, all_out_tokens)
+    return {
+        "input_tokens": in_tokens,
+        "output_tokens": max(all_out_tokens - thinking_tokens, 0),
+        "thinking_tokens": thinking_tokens,
+        "input_cost": input_cost,
+        "output_cost": output_cost,
+        "cost": input_cost + output_cost,
+    }
 
 
 @backoff.on_exception(
@@ -84,9 +98,9 @@ def query_local_openai(
     thought = getattr(response.choices[0].message, "reasoning_content", "") or ""
     new_msg_history.append({"role": "assistant", "content": content})
 
-    in_tokens, all_out_tokens, thinking_tokens = _extract_usage(response)
-    out_tokens = max(all_out_tokens - thinking_tokens, 0)
-    input_cost, output_cost = _extract_costs(model, in_tokens, all_out_tokens)
+    cost_results = get_local_openai_costs(response, model)
+    hit_limit = getattr(response.choices[0], "finish_reason", None) == "length"
+    raise_if_output_limit_left_no_text("Local OpenAI", content, hit_limit, cost_results)
 
     return QueryResult(
         content=content,
@@ -95,12 +109,7 @@ def query_local_openai(
         new_msg_history=new_msg_history,
         model_name=model,
         kwargs=kwargs,
-        input_tokens=in_tokens,
-        output_tokens=out_tokens,
-        thinking_tokens=thinking_tokens,
-        cost=input_cost + output_cost,
-        input_cost=input_cost,
-        output_cost=output_cost,
+        **cost_results,
         thought=thought,
         model_posteriors=model_posteriors,
     )
@@ -148,9 +157,9 @@ async def query_local_openai_async(
     thought = getattr(response.choices[0].message, "reasoning_content", "") or ""
     new_msg_history.append({"role": "assistant", "content": content})
 
-    in_tokens, all_out_tokens, thinking_tokens = _extract_usage(response)
-    out_tokens = max(all_out_tokens - thinking_tokens, 0)
-    input_cost, output_cost = _extract_costs(model, in_tokens, all_out_tokens)
+    cost_results = get_local_openai_costs(response, model)
+    hit_limit = getattr(response.choices[0], "finish_reason", None) == "length"
+    raise_if_output_limit_left_no_text("Local OpenAI", content, hit_limit, cost_results)
 
     return QueryResult(
         content=content,
@@ -159,12 +168,7 @@ async def query_local_openai_async(
         new_msg_history=new_msg_history,
         model_name=model,
         kwargs=kwargs,
-        input_tokens=in_tokens,
-        output_tokens=out_tokens,
-        thinking_tokens=thinking_tokens,
-        cost=input_cost + output_cost,
-        input_cost=input_cost,
-        output_cost=output_cost,
+        **cost_results,
         thought=thought,
         model_posteriors=model_posteriors,
     )

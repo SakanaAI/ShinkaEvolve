@@ -10,7 +10,12 @@ from shinka.llm.constants import (
     BACKOFF_MAX_VALUE,
     GEMINI_THINKING_LEVEL_MODELS,
 )
-from .errors import NonRetryableLLMError, StructuredOutputNotSupportedError
+from .errors import (
+    EmptyResponseError,
+    NonRetryableLLMError,
+    StructuredOutputNotSupportedError,
+    raise_if_output_limit_left_no_text,
+)
 from .pricing import calculate_cost
 from .result import QueryResult
 from .retry import fail_fast_on_permanent_status
@@ -28,7 +33,10 @@ GeminiStructuredOutputError = StructuredOutputNotSupportedError
 
 
 def _giveup_gemini(exc: Exception) -> bool:
-    return isinstance(exc, (NonRetryableLLMError, APIBudgetExceeded))
+    # The LLM client counts a billed empty reply and decides whether to send it again.
+    return isinstance(
+        exc, (NonRetryableLLMError, APIBudgetExceeded, EmptyResponseError)
+    )
 
 
 def build_gemini_thinking_config(thinking_budget: int):
@@ -214,6 +222,14 @@ def gemini_extract_thoughts_and_content(response):
     return thought, content
 
 
+def _hit_output_limit(response) -> bool:
+    candidates = getattr(response, "candidates", None)
+    if not candidates:  # A blocked prompt has none.
+        return False
+    finish_reason = getattr(candidates[0], "finish_reason", None)
+    return finish_reason == types.FinishReason.MAX_TOKENS
+
+
 @backoff.on_exception(
     backoff.expo,
     (Exception,),  # Catch all exceptions for Gemini API errors
@@ -277,6 +293,9 @@ def query_gemini(
 
     # Get token counts and costs
     cost_results = get_gemini_costs(response, model)
+    raise_if_output_limit_left_no_text(
+        "Gemini", content, _hit_output_limit(response), cost_results
+    )
 
     # Collect all results
     result = QueryResult(
@@ -360,6 +379,9 @@ async def query_gemini_async(
 
     # Get token counts and costs
     cost_results = get_gemini_costs(response, model)
+    raise_if_output_limit_left_no_text(
+        "Gemini", content, _hit_output_limit(response), cost_results
+    )
 
     result = QueryResult(
         content=content,

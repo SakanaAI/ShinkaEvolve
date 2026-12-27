@@ -2,6 +2,7 @@ import backoff
 import openai
 from shinka.api_budget import check_provider_attempt, mark_provider_retry_wait
 from shinka.llm.constants import BACKOFF_MAX_TIME, BACKOFF_MAX_TRIES, BACKOFF_MAX_VALUE
+from .errors import raise_if_output_limit_left_no_text
 from .pricing import calculate_cost, model_exists
 from .result import QueryResult
 from .retry import fail_fast_on_permanent_status
@@ -105,6 +106,8 @@ def query_deepseek(
 
     # Get token counts and costs
     cost_results = get_deepseek_costs(response, model)
+    hit_limit = getattr(response.choices[0], "finish_reason", None) == "length"
+    raise_if_output_limit_left_no_text("DeepSeek", content, hit_limit, cost_results)
 
     # Collect all results
     result = QueryResult(
@@ -171,6 +174,8 @@ async def query_deepseek_async(
     # Get token counts and costs (parity with the sync path: reasoning tokens
     # are subtracted from output and reported via thinking_tokens).
     cost_results = get_deepseek_costs(response, model)
+    hit_limit = getattr(response.choices[0], "finish_reason", None) == "length"
+    raise_if_output_limit_left_no_text("DeepSeek", content, hit_limit, cost_results)
 
     return QueryResult(
         content=content,

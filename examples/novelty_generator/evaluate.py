@@ -96,7 +96,7 @@ def evaluate_with_lm_judge(
             )
 
             total_costs = llm_judge_response.cost or 0
-            response_content = llm_judge_response.content
+            response_content = llm_judge_response.content or ""
 
             llm_judge_scores: dict = extract_results(response_content)
 
