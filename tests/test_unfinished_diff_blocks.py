@@ -1,7 +1,7 @@
 import pytest
 
 from shinka.core.async_runner import ShinkaEvolveRunner
-from shinka.edit.apply_diff import apply_diff_patch
+from shinka.edit.apply_diff import PatchError, apply_diff_patch, apply_search_replace
 
 ORIGINAL = """# EVOLVE-BLOCK-START
 def score():
@@ -38,6 +38,9 @@ HALF_EDITS = {
     "ends in the REPLACE text": CALL_HELPER + ADD_HELPER[:-20],
     "ends in the REPLACE line": CALL_HELPER + ADD_HELPER[:-1],
     "no separator": CALL_HELPER + ADD_HELPER.replace("=======\n", ""),
+    "no separator before next block": CALL_HELPER.replace("=======\n", "") + ADD_HELPER,
+    "no separator or REPLACE line before next block": UNCLOSED.replace("=======\n", "")
+    + ADD_HELPER,
     "no REPLACE line": UNCLOSED + ADD_HELPER,
     "tag on the first line": f"<DIFF>{CALL_HELPER}{ADD_HELPER[:-1]}",
     "tag on the first line, no REPLACE text or line": "<DIFF>"
@@ -124,3 +127,12 @@ def test_an_unfinished_block_is_reported_as_a_patch_that_does_not_apply() -> Non
     )
 
     assert failure_class == "patch_apply_failed"
+
+
+def test_unfinished_block_before_complete_block_is_rejected_even_when_non_strict() -> (
+    None
+):
+    patch = CALL_HELPER + UNCLOSED.replace("=======\n", "") + ADD_HELPER
+
+    with pytest.raises(PatchError, match="2 of 3"):
+        apply_search_replace(patch, ORIGINAL, strict=False)

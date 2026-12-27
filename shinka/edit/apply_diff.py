@@ -402,12 +402,12 @@ def _reject_marker_only_search(patch_text: str, original: str) -> None:
 def _reject_unfinished_blocks(patch_text: str, original: str) -> None:
     """Raise when a SEARCH line belongs to no block that PATCH_PATTERN can read.
 
-    Such a line is left when the complete blocks are taken out. Their REPLACE
-    text stays, because a block without its last line takes over the next one.
-    If the program itself contains SEARCH lines, an edit may quote them, so that
-    text goes too.
+    Such a line is left when the complete blocks are taken out. Their SEARCH
+    and REPLACE text stays, because a block missing its separator or closing
+    line takes over the next one. If the program itself contains SEARCH lines,
+    an edit may quote them, so that text goes too.
     """
-    replace_text = "" if SEARCH_HEADER.search(original) else r"\n\2\n"
+    replace_text = "" if SEARCH_HEADER.search(original) else r"\n\1\n\2\n"
     rest, complete = PATCH_PATTERN.subn(replace_text, patch_text)
     unfinished = len(SEARCH_HEADER.findall(rest))
     if unfinished:
