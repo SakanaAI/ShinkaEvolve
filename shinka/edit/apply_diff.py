@@ -32,6 +32,8 @@ PATCH_PATTERN = re.compile(
     r"(.*?)(?:^|\n)\s*>{7}[^\S\n]*REPLACE[^\S\n]*$",
     re.DOTALL | re.MULTILINE,
 )
+# The first line of a block, even if it is misspelled or the reply ends in it.
+SEARCH_HEADER = re.compile(r"^[^\S\n]*<{5}(?:<*\s*SEARCH\b|[^\n]*\Z)", re.MULTILINE)
 
 
 EVOLVE_START = re.compile(
@@ -395,6 +397,28 @@ def _reject_marker_only_search(patch_text: str, original: str) -> None:
         if single_region and not EVOLVE_START.search(search):
             continue
         raise PatchError(_MARKER_ONLY_SEARCH_ERROR)
+
+
+def _reject_unfinished_blocks(patch_text: str, original: str) -> None:
+    """Raise when a SEARCH line belongs to no block that PATCH_PATTERN can read.
+
+    Such a line is left when the complete blocks are taken out. Their REPLACE
+    text stays, because a block without its last line takes over the next one.
+    If the program itself contains SEARCH lines, an edit may quote them, so that
+    text goes too.
+    """
+    replace_text = "" if SEARCH_HEADER.search(original) else r"\n\2\n"
+    rest, complete = PATCH_PATTERN.subn(replace_text, patch_text)
+    unfinished = len(SEARCH_HEADER.findall(rest))
+    if unfinished:
+        raise PatchError(
+            f"No changes applied: only {complete} of {complete + unfinished} "
+            "SEARCH/REPLACE blocks are complete\n\n"
+            "Suggestions:\n"
+            "1. Give every block a <<<<<<< SEARCH line, a ======= line and a "
+            ">>>>>>> REPLACE line, each with nothing else on it\n"
+            "2. Send all blocks again, with shorter ones if the answer was cut off"
+        )
 
 
 def _find_similar_lines(
@@ -844,6 +868,7 @@ def apply_search_replace(
     Mutable ranges are recalculated after each replacement to account for
     text changes.
     """
+    _reject_unfinished_blocks(patch_text, original)
     _reject_marker_only_search(patch_text, original)
     new_text = original
     num_applied = 0
