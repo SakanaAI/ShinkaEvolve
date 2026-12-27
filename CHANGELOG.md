@@ -37,6 +37,17 @@ All notable changes to `shinka-evolve` are documented in this file.
 
 ### Changed
 
+- Cluster embeddings in the subspace they span via QR decomposition in
+  `EmbeddingClient.get_embedding_clusters` when there are fewer programs than
+  dimensions in PR #281, reducing peak memory and CPU time during plotting
+  updates while preserving raw-space clustering. Thanks to @ukirose for the
+  optimization, benchmarks, and tests.
+- Lazily load runner and analysis dependencies (`openai`, `anthropic`,
+  `google.genai`, `pandas`, `hydra`) via `shinka._lazy` in `shinka.core` and
+  `shinka.utils` (and import `load_hydra_config` directly in
+  `shinka.eval_hydra`) in PR #278 so evaluation processes using
+  `run_shinka_eval` avoid runner startup overhead and memory usage. Thanks to
+  @ukirose for the optimization and tests.
 - Update the bundled Gemini 4 Argon pricing snapshot to standard rates ($4/$20
   per million input/output tokens). Saved runs retain their recorded rates.
 - Start local evaluation processes without provider credentials in PR #254.
@@ -122,6 +133,21 @@ All notable changes to `shinka-evolve` are documented in this file.
 
 ### Fixed
 
+- Stop proposal retries and preserve billed costs when Anthropic, Gemini,
+  DeepSeek, or local OpenAI-compatible responses exhaust their output token
+  limit without text in PR #280 (matching OpenAI handling from PR #211), and
+  guard empty judge replies in `examples/novelty_generator/evaluate.py`. Thanks
+  to @ukirose for the fix and tests.
+- Reject the entire diff edit in `apply_search_replace` when any
+  `SEARCH/REPLACE` block is truncated or missing its separator or closing
+  marker in PR #279 (including an unseparated block swallowing a following
+  block), preventing partial edits and marker leakage. Thanks to @ukirose for
+  the fix and tests.
+- Run task-directory `evaluate.py` in place in `shinka_run` so evaluators can
+  import sibling modules and read files relative to `__file__` (while keeping
+  the `results_dir/evaluate.py` copy as a record), and reject empty
+  `evaluate.py` or `initial.<ext>` files before starting a run in PR #277.
+  Thanks to @ukirose for the fix, docs, and tests.
 - Embed all evolvable code extracted via `redact_immutable` for novelty checks
   in `get_code_embedding_async` in PR #276, chunking and unit-normalizing
   length-weighted averages for long evolvable regions while preserving billed
