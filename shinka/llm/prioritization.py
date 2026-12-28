@@ -991,9 +991,9 @@ class AsymmetricUCB(BanditBase):
                     # apply cost_power to amplify cost differences
                     # power > 1 more aggressively favors cheap models
                     cost_ratio_scaled = np.power(cost_ratio_norm, self.cost_power)
-                    # additive blend: at k=1, only cost matters; at k=0, only reward
-                    k = self.cost_aware_coefficient
-                    scores = (1.0 - k) * scores + k * cost_ratio_scaled
+                    # additive blend: at w=1, only cost matters; at w=0, only reward
+                    w = self.cost_aware_coefficient
+                    scores = (1.0 - w) * scores + w * cost_ratio_scaled
 
             probs[idx] = self._epsilon_greedy(scores, idx, self.epsilon)
             return probs
@@ -1055,9 +1055,9 @@ class AsymmetricUCB(BanditBase):
                     # apply cost_power to amplify cost differences
                     # power > 1 more aggressively favors cheap models
                     cost_ratio_scaled = np.power(cost_ratio_norm, self.cost_power)
-                    # additive blend: at k=1, only cost matters; at k=0, only reward
-                    k = self.cost_aware_coefficient
-                    scores = (1.0 - k) * scores + k * cost_ratio_scaled
+                    # additive blend: at w=1, only cost matters; at w=0, only reward
+                    w = self.cost_aware_coefficient
+                    scores = (1.0 - w) * scores + w * cost_ratio_scaled
 
             p = self._epsilon_greedy(scores, idx, self.epsilon)
             i = int(self.rng.choice(A, p=p))
