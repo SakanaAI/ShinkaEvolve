@@ -3273,7 +3273,11 @@ class ShinkaEvolveRunner:
         proposal_started_at = time.time()
         sampling_worker_id = None
         active_proposals_at_start = len(self.active_proposal_tasks)
-        lock_state = {"acquired": False, "abandoned": False}
+        lock_state = {
+            "acquired": False,
+            "abandoned": False,
+            "guard": threading.Lock(),
+        }
         try:
             if self.verbose:
                 logger.info(f"Generating proposal for generation {generation}")
@@ -3303,11 +3307,15 @@ class ShinkaEvolveRunner:
                 except BaseException:
                     Path(lock_file).unlink(missing_ok=True)
                     raise
-                lock_state["acquired"] = True
-                if lock_state["abandoned"]:
-                    # The awaiter was cancelled before it could take ownership.
+                with lock_state["guard"]:
+                    lock_state["acquired"] = True
+                    abandoned = lock_state["abandoned"]
+                    if abandoned:
+                        # The awaiter was cancelled before it could take ownership.
+                        lock_state["acquired"] = False
+                if abandoned:
                     Path(lock_file).unlink(missing_ok=True)
-                    lock_state["acquired"] = False
+                    return False
                 return True
 
             can_proceed = await loop.run_in_executor(None, sync_check_and_create_lock)
@@ -3368,13 +3376,14 @@ class ShinkaEvolveRunner:
                     loop = asyncio.get_event_loop()
                     await loop.run_in_executor(None, Path(lock_file).unlink)
 
-                if lock_state["acquired"]:
-                    if Path(lock_file).exists():
-                        await unlink_async()
-                else:
-                    # If the executor worker is still running after cancellation,
-                    # it will release the lock itself once it checks this flag.
-                    lock_state["abandoned"] = True
+                with lock_state["guard"]:
+                    acquired = lock_state["acquired"]
+                    if not acquired:
+                        # If the executor worker is still running after
+                        # cancellation, it will release the lock itself.
+                        lock_state["abandoned"] = True
+                if acquired and Path(lock_file).exists():
+                    await unlink_async()
 
             except Exception as e:
                 logger.warning(

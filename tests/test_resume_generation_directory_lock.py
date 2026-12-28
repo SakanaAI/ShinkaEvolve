@@ -1,12 +1,14 @@
 """A leftover generation directory must not block resuming an unsettled generation."""
 
 import asyncio
+import os
 import threading
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 
+import shinka.core.async_runner as async_runner
 from shinka.core.async_runner import FOLDER_PREFIX, ShinkaEvolveRunner
 
 
@@ -84,6 +86,36 @@ def test_cancellation_during_lock_acquisition_releases_lock(tmp_path, monkeypatc
         with pytest.raises(asyncio.CancelledError):
             await task
         await asyncio.to_thread(finished.wait, 5)
+
+    asyncio.run(run())
+
+    assert not (gen_dir / ".generation_lock").exists()
+    runner._generate_evolved_proposal.assert_not_awaited()
+
+
+def test_cancellation_after_lock_created_releases_lock(tmp_path, monkeypatch):
+    gen_dir = tmp_path / f"{FOLDER_PREFIX}_1"
+    runner = _runner(tmp_path)
+    entered = threading.Event()
+    proceed = threading.Event()
+    real_open = os.open
+
+    def gated_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if ".generation_lock" in str(path):
+            entered.set()
+            assert proceed.wait(timeout=5)
+        return fd
+
+    monkeypatch.setattr(async_runner.os, "open", gated_open)
+
+    async def run():
+        task = asyncio.create_task(runner._generate_proposal_async(1, "task-1"))
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        proceed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
     asyncio.run(run())
 
