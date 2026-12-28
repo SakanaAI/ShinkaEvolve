@@ -1,6 +1,7 @@
 import pandas as pd
 import json
 import logging
+import re
 import sqlite3
 from pathlib import Path
 from typing import Optional, Tuple, Union
@@ -370,6 +371,7 @@ def store_best_path(df: pd.DataFrame, results_dir: str):
     meta_dir = Path(f"{path_dir}/meta")
     meta_dir.mkdir(exist_ok=True)
 
+    written = set()
     i = 0
     for _, row in best_path.iterrows():
         print(f"\nGeneration {row['generation']} - Score: {row['combined_score']:.2f}")
@@ -378,10 +380,12 @@ def store_best_path(df: pd.DataFrame, results_dir: str):
         if pd.notna(row["code_diff"]):
             patch_path = patch_dir / f"patch_{i}.patch"
             patch_path.write_text(str(row["code_diff"]), encoding="utf-8")
+            written.add(patch_path)
             print(f"Saved patch to {patch_path}")
 
         base_path = code_dir / f"main_{i}.py"
         base_path.write_text(str(row["code"]), encoding="utf-8")
+        written.add(base_path)
 
         # store row data as json, handle non-serializable types
         import datetime
@@ -403,7 +407,23 @@ def store_best_path(df: pd.DataFrame, results_dir: str):
             json.dumps(row.to_dict(), default=default_serializer),
             encoding="utf-8",
         )
+        written.add(row_data_path)
         print(f"Saved meta data to {row_data_path}")
         print(f"Saved base code to {base_path}")
         print(row["patch_name"])
         i += 1
+
+    # A newly best program can follow a shorter branch than the previous best.
+    # Remove only obsolete generated artifacts, after the new export succeeds.
+    for directory, pattern in (
+        (patch_dir, r"patch_[0-9]+\.patch"),
+        (code_dir, r"main_[0-9]+\.py"),
+        (meta_dir, r"meta_[0-9]+\.json"),
+    ):
+        for path in directory.iterdir():
+            if (
+                path not in written
+                and re.fullmatch(pattern, path.name)
+                and path.is_file()
+            ):
+                path.unlink()
