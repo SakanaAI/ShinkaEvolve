@@ -342,6 +342,63 @@ def test_load_programs_to_df_reports_a_directory_without_database(tmp_path, caps
     assert "Database file not found" in capsys.readouterr().out
 
 
+def test_load_programs_to_df_include_prompts_keeps_tuple_on_missing_database(tmp_path):
+    missing = tmp_path / "missing.sqlite"
+
+    assert load_programs_to_df(str(missing), include_prompts=True, verbose=False) == (
+        None,
+        None,
+    )
+
+
+def test_load_programs_to_df_include_prompts_keeps_tuple_on_ambiguous_directory(
+    tmp_path,
+):
+    _write_db(tmp_path / "a.sqlite")
+    _write_db(tmp_path / "b.sqlite")
+
+    assert load_programs_to_df(str(tmp_path), include_prompts=True, verbose=False) == (
+        None,
+        None,
+    )
+
+
+def test_load_programs_to_df_include_prompts_returns_empty_frame_and_prompts(
+    tmp_path,
+):
+    _write_db(tmp_path / "programs.sqlite", num_programs=0)
+
+    frame, prompts = load_programs_to_df(
+        str(tmp_path), include_prompts=True, verbose=False
+    )
+
+    assert frame is not None
+    assert frame.empty
+    assert prompts is None
+
+
+def test_load_programs_to_df_include_prompts_loads_prompts_without_programs(tmp_path):
+    _write_db(tmp_path / "programs.sqlite", num_programs=0)
+    with closing(sqlite3.connect(tmp_path / "prompts.sqlite")) as conn:
+        conn.execute(
+            "CREATE TABLE system_prompts "
+            "(id TEXT, prompt_text TEXT, generation INTEGER, timestamp REAL)"
+        )
+        conn.execute(
+            "INSERT INTO system_prompts VALUES ('s1', 'prompt text', 0, 0.0)"
+        )
+        conn.commit()
+
+    frame, prompts = load_programs_to_df(
+        str(tmp_path), include_prompts=True, verbose=False
+    )
+
+    assert frame is not None
+    assert frame.empty
+    assert prompts is not None
+    assert list(prompts["id"]) == ["s1"]
+
+
 # -- Hydra presets ------------------------------------------------------------
 
 

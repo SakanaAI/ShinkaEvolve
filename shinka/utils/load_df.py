@@ -44,18 +44,20 @@ def load_programs_to_df(
 
     if db_path_str.endswith(".sqlite") or db_path_str.endswith(".db"):
         db_file = Path(db_path_str)
+        results_dir = db_file.parent
     else:
+        results_dir = Path(db_path_str)
         try:
             db_file = find_run_db_path(db_path_str, default_db_name)
         except AmbiguousRunDatabaseError as e:
             print(f"Error: {e}")
-            return None
+            return (None, None) if include_prompts else None
         if db_file.name != default_db_name:
             print(f"Loading {db_file.name}: {default_db_name} holds no programs.")
 
     if not db_file.exists():
         print(f"Error: Database file not found at {db_path_str}")
-        return None
+        return (None, None) if include_prompts else None
 
     conn = None
     try:
@@ -67,6 +69,9 @@ def load_programs_to_df(
 
         if not all_program_rows:
             print(f"No programs found in the database: {db_path_str}")
+            if include_prompts:
+                prompts_df = load_prompts_to_df(str(results_dir), verbose=verbose)
+                return pd.DataFrame(), prompts_df
             return pd.DataFrame()  # Return empty DataFrame if no programs
 
         # Get column names from cursor.description
@@ -157,11 +162,6 @@ def load_programs_to_df(
             print(f"Avg cost per program: ${programs_df['total_cost'].mean():.2f}")
 
         if include_prompts:
-            # Determine prompts database path
-            if db_path_str.endswith(".sqlite") or db_path_str.endswith(".db"):
-                results_dir = Path(db_path_str).parent
-            else:
-                results_dir = Path(db_path_str)
             prompts_df = load_prompts_to_df(str(results_dir), verbose=verbose)
             return programs_df, prompts_df
 
