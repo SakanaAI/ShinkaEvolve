@@ -2812,7 +2812,15 @@ class ProgramDatabase:
         criteria = getattr(self.config, "archive_criteria", {"combined_score": 1.0})
         use_ranked = archive_programs is not None and len(criteria) > 1
 
-        if use_ranked:
+        if len(criteria) == 1 and criteria != {"combined_score": 1.0}:
+            # A single configured criterion still defines its own value and
+            # direction (negative weight means lower is better).
+            criterion, weight = next(iter(criteria.items()))
+            s1 = self._get_criterion_value(program1, criterion)
+            s2 = self._get_criterion_value(program2, criterion)
+            if s1 != s2:
+                return (s1 > s2) if weight > 0 else (s1 < s2)
+        elif use_ranked:
             # Use rank-based scoring with archive context
             # Rank each program against the archive and the other program, so
             # both are ranked in the same population and their own comparison
