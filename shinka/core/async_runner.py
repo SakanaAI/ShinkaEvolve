@@ -3273,7 +3273,7 @@ class ShinkaEvolveRunner:
         proposal_started_at = time.time()
         sampling_worker_id = None
         active_proposals_at_start = len(self.active_proposal_tasks)
-        lock_acquired = False
+        lock_state = {"acquired": False, "abandoned": False}
         try:
             if self.verbose:
                 logger.info(f"Generating proposal for generation {generation}")
@@ -3293,12 +3293,21 @@ class ShinkaEvolveRunner:
                 # endpoint-failed run must remain reusable on resume; the
                 # exclusive lock file is the ownership marker.
                 Path(gen_dir).mkdir(parents=True, exist_ok=True)
+                Path(results_dir).mkdir(parents=True, exist_ok=True)
                 try:
                     fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
                 except FileExistsError:
                     return False
-                os.close(fd)
-                Path(results_dir).mkdir(parents=True, exist_ok=True)
+                try:
+                    os.close(fd)
+                except BaseException:
+                    Path(lock_file).unlink(missing_ok=True)
+                    raise
+                lock_state["acquired"] = True
+                if lock_state["abandoned"]:
+                    # The awaiter was cancelled before it could take ownership.
+                    Path(lock_file).unlink(missing_ok=True)
+                    lock_state["acquired"] = False
                 return True
 
             can_proceed = await loop.run_in_executor(None, sync_check_and_create_lock)
@@ -3307,7 +3316,6 @@ class ShinkaEvolveRunner:
                     f"Generation {generation} already being processed, aborting duplicate task"
                 )
                 return None
-            lock_acquired = True
 
             # Get current meta recommendations (no updates here - only during evaluation completion)
             meta_recs, meta_summary, meta_scratch = None, None, None
@@ -3360,8 +3368,13 @@ class ShinkaEvolveRunner:
                     loop = asyncio.get_event_loop()
                     await loop.run_in_executor(None, Path(lock_file).unlink)
 
-                if lock_acquired and Path(lock_file).exists():
-                    await unlink_async()
+                if lock_state["acquired"]:
+                    if Path(lock_file).exists():
+                        await unlink_async()
+                else:
+                    # If the executor worker is still running after cancellation,
+                    # it will release the lock itself once it checks this flag.
+                    lock_state["abandoned"] = True
 
             except Exception as e:
                 logger.warning(

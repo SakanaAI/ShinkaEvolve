@@ -1,8 +1,11 @@
 """A leftover generation directory must not block resuming an unsettled generation."""
 
 import asyncio
+import threading
 from pathlib import Path
 from unittest.mock import AsyncMock
+
+import pytest
 
 from shinka.core.async_runner import FOLDER_PREFIX, ShinkaEvolveRunner
 
@@ -46,3 +49,43 @@ def test_active_lock_still_blocks_duplicate_proposal_and_keeps_lock(tmp_path):
     assert result is None
     runner._generate_evolved_proposal.assert_not_awaited()
     assert lock.exists()
+
+
+def test_cancellation_during_lock_acquisition_releases_lock(tmp_path, monkeypatch):
+    gen_dir = tmp_path / f"{FOLDER_PREFIX}_1"
+    runner = _runner(tmp_path)
+    entered = threading.Event()
+    proceed = threading.Event()
+    finished = threading.Event()
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        real_run_in_executor = loop.run_in_executor
+
+        def gated_executor(executor, func, *args):
+            if getattr(func, "__name__", "") == "sync_check_and_create_lock":
+
+                def gated():
+                    try:
+                        entered.set()
+                        assert proceed.wait(timeout=5)
+                        return func(*args)
+                    finally:
+                        finished.set()
+
+                return real_run_in_executor(executor, gated)
+            return real_run_in_executor(executor, func, *args)
+
+        monkeypatch.setattr(loop, "run_in_executor", gated_executor)
+        task = asyncio.create_task(runner._generate_proposal_async(1, "task-1"))
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        proceed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.to_thread(finished.wait, 5)
+
+    asyncio.run(run())
+
+    assert not (gen_dir / ".generation_lock").exists()
+    runner._generate_evolved_proposal.assert_not_awaited()
