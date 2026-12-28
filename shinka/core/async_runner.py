@@ -3273,6 +3273,7 @@ class ShinkaEvolveRunner:
         proposal_started_at = time.time()
         sampling_worker_id = None
         active_proposals_at_start = len(self.active_proposal_tasks)
+        lock_acquired = False
         try:
             if self.verbose:
                 logger.info(f"Generating proposal for generation {generation}")
@@ -3288,27 +3289,25 @@ class ShinkaEvolveRunner:
             loop = asyncio.get_event_loop()
 
             def sync_check_and_create_lock():
-                if Path(lock_file).exists():
+                # A leftover generation directory from an interrupted or
+                # endpoint-failed run must remain reusable on resume; the
+                # exclusive lock file is the ownership marker.
+                Path(gen_dir).mkdir(parents=True, exist_ok=True)
+                try:
+                    fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                except FileExistsError:
                     return False
-                Path(gen_dir).mkdir(parents=True, exist_ok=False)  # Fail if exists
+                os.close(fd)
                 Path(results_dir).mkdir(parents=True, exist_ok=True)
-                Path(lock_file).touch()
                 return True
 
-            try:
-                can_proceed = await loop.run_in_executor(
-                    None, sync_check_and_create_lock
-                )
-                if not can_proceed:
-                    logger.warning(
-                        f"Generation {generation} already being processed or directory exists, aborting"
-                    )
-                    return None
-            except FileExistsError:
+            can_proceed = await loop.run_in_executor(None, sync_check_and_create_lock)
+            if not can_proceed:
                 logger.warning(
-                    f"Generation {generation} directory already exists, aborting duplicate task"
+                    f"Generation {generation} already being processed, aborting duplicate task"
                 )
                 return None
+            lock_acquired = True
 
             # Get current meta recommendations (no updates here - only during evaluation completion)
             meta_recs, meta_summary, meta_scratch = None, None, None
@@ -3361,7 +3360,7 @@ class ShinkaEvolveRunner:
                     loop = asyncio.get_event_loop()
                     await loop.run_in_executor(None, Path(lock_file).unlink)
 
-                if Path(lock_file).exists():
+                if lock_acquired and Path(lock_file).exists():
                     await unlink_async()
 
             except Exception as e:
