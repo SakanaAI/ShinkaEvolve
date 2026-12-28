@@ -134,3 +134,57 @@ def test_best_path_is_empty_when_no_correct_program_has_a_score():
     )
 
     assert get_path_to_best_node(df).empty
+
+
+def test_best_path_reexport_removes_stale_artifacts(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    db_path = run_dir / "programs.sqlite"
+    _write_run(db_path, tmp_path, num_children=2)
+    df = load_programs_to_df(str(run_dir), verbose=False)
+    assert df is not None
+    store_best_path(df, str(run_dir))
+
+    best_path_dir = run_dir / "best_path"
+    assert (best_path_dir / "patches" / "patch_2.patch").is_file()
+    note = best_path_dir / "patches" / "notes.txt"
+    note.write_text("keep me")
+
+    # A better program branches directly from the seed, shortening the path.
+    config = DatabaseConfig(db_path=str(db_path), num_islands=1)
+    with closing(ProgramDatabase(config, embedding_model="")) as db:
+        diff_path = write_git_diff(
+            "value = 0\n", "value = 3\n", "original.py", tmp_path / "edit.diff"
+        )
+        db.add(
+            Program(
+                id="g3",
+                code="value = 3\n",
+                parent_id="g0",
+                generation=3,
+                correct=True,
+                combined_score=3.0,
+                code_diff=diff_path.read_text(),
+                metadata={"patch_name": "better-branch"},
+            )
+        )
+
+    df = load_programs_to_df(str(run_dir), verbose=False)
+    assert df is not None
+    assert get_path_to_best_node(df)["id"].tolist() == ["g0", "g3"]
+    store_best_path(df, str(run_dir))
+
+    assert {p.name for p in (best_path_dir / "patches").iterdir()} == {
+        "patch_1.patch",
+        "notes.txt",
+    }
+    assert {p.name for p in (best_path_dir / "code").iterdir()} == {
+        "main_0.py",
+        "main_1.py",
+    }
+    assert {p.name for p in (best_path_dir / "meta").iterdir()} == {
+        "meta_0.json",
+        "meta_1.json",
+    }
+    assert "+value = 3" in (best_path_dir / "patches" / "patch_1.patch").read_text()
+    assert note.read_text() == "keep me"
