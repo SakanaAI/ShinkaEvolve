@@ -133,6 +133,15 @@ All notable changes to `shinka-evolve` are documented in this file.
 
 ### Fixed
 
+- Preserve the virtual-pull batch counter in `AsymmetricUCB._posterior_batch`
+  when `cost_aware_coef > 0` in PR #285 by using a separate blend-weight
+  variable instead of overwriting `k`, preventing cost-aware posterior batching
+  from stopping after a single draw. Thanks to @KaelLee335 for the fix and
+  regression test.
+- Keep the documented `(programs_df, prompts_df)` tuple return shape in
+  `load_programs_to_df(..., include_prompts=True)` across missing-database,
+  ambiguous-directory, and empty-`programs` early exits in PR #283. Thanks to
+  @KaelLee335 for the fix and regression tests.
 - Stop proposal retries and preserve billed costs when Anthropic, Gemini,
   DeepSeek, or local OpenAI-compatible responses exhaust their output token
   limit without text in PR #280 (matching OpenAI handling from PR #211), and
