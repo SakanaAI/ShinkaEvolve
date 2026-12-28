@@ -3273,6 +3273,9 @@ class ShinkaEvolveRunner:
         proposal_started_at = time.time()
         sampling_worker_id = None
         active_proposals_at_start = len(self.active_proposal_tasks)
+        lock_acquired = False
+        lock_abandoned = False
+        lock_guard = threading.Lock()
         try:
             if self.verbose:
                 logger.info(f"Generating proposal for generation {generation}")
@@ -3293,6 +3296,14 @@ class ShinkaEvolveRunner:
                 Path(gen_dir).mkdir(parents=True, exist_ok=False)  # Fail if exists
                 Path(results_dir).mkdir(parents=True, exist_ok=True)
                 Path(lock_file).touch()
+                with lock_guard:
+                    nonlocal lock_acquired, lock_abandoned
+                    if lock_abandoned:
+                        # The awaiter was cancelled before ownership could be
+                        # handed over; release the lock created by this worker.
+                        Path(lock_file).unlink(missing_ok=True)
+                        return False
+                    lock_acquired = True
                 return True
 
             try:
@@ -3352,17 +3363,26 @@ class ShinkaEvolveRunner:
             logger.error(f"Error generating proposal for generation {generation}: {e}")
             return None
         finally:
-            # Cleanup: remove lock file and task tracking
+            # Cleanup: remove only the lock owned by this task and task tracking
             try:
                 gen_dir = f"{self.results_dir}/{FOLDER_PREFIX}_{generation}"
                 lock_file = f"{gen_dir}/.generation_lock"
 
-                async def unlink_async():
-                    loop = asyncio.get_event_loop()
-                    await loop.run_in_executor(None, Path(lock_file).unlink)
+                with lock_guard:
+                    if lock_acquired:
+                        lock_acquired = False
+                        should_unlink = True
+                    else:
+                        # This task never acquired the lock. A still-running
+                        # executor worker will release its own lock after
+                        # cancellation; never remove another task's lock.
+                        lock_abandoned = True
+                        should_unlink = False
 
-                if Path(lock_file).exists():
-                    await unlink_async()
+                if should_unlink:
+                    # Synchronous unlink has no await point, so a cancellation
+                    # cannot interrupt cleanup and leave the lock orphaned.
+                    Path(lock_file).unlink(missing_ok=True)
 
             except Exception as e:
                 logger.warning(
