@@ -74,3 +74,40 @@ def test_ranked_is_better_compares_the_two_programs_directly():
             assert not db._is_better(worse, better, context)
         finally:
             db.close()
+
+
+def test_single_criterion_archive_honors_configured_value_and_direction():
+    long_code = "def f():\n" + "\n".join(f"    x{i} = {i}" for i in range(20))
+    short_code = "def f():\n    return 1\n"
+
+    for criteria, winner in [
+        ({"loc": -1.0}, "shorter"),
+        ({"combined_score": -1.0}, "lower_score"),
+    ]:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = ProgramDatabase(
+                config=DatabaseConfig(
+                    db_path=str(Path(tmpdir) / "single.db"),
+                    num_islands=1,
+                    archive_size=1,
+                    archive_criteria=criteria,
+                )
+            )
+            try:
+                programs = {
+                    "longer": _program("longer", 10.0),
+                    "shorter": _program("shorter", 9.0),
+                    "lower_score": _program("lower_score", 0.0),
+                }
+                programs["longer"].code = long_code
+                programs["shorter"].code = short_code
+                programs["lower_score"].code = long_code
+                for offset, program in enumerate(programs.values()):
+                    program.timestamp = 1000.0 + offset
+
+                db.add(programs["longer"])
+                db.add(programs[winner])
+
+                assert _archive_ids(db) == {winner}, criteria
+            finally:
+                db.close()
