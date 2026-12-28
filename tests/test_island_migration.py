@@ -1,3 +1,5 @@
+import pytest
+
 from shinka.database import DatabaseConfig, Program, ProgramDatabase
 
 
@@ -49,3 +51,71 @@ def test_migration_counts_come_from_pre_migration_populations(tmp_path):
                 assert islands[f"i{island}_0"] == island
         finally:
             db.close()
+
+
+@pytest.mark.parametrize("num_islands", [1, 2])
+def test_spawned_island_sends_and_receives_programs(tmp_path, num_islands):
+    db = ProgramDatabase(
+        config=DatabaseConfig(
+            db_path=str(tmp_path / "migration.db"),
+            num_islands=num_islands,
+            migration_rate=0.5,
+        )
+    )
+    try:
+        db.add(Program(id="seed", code="x = 0\n", correct=True, combined_score=0.1))
+        assert db.island_manager.spawn_new_island()
+        roots = {
+            row["island_idx"]: row["id"]
+            for row in db.cursor.execute("SELECT id, island_idx FROM programs")
+        }
+        spawned = num_islands
+        assert sorted(roots) == list(range(num_islands + 1))
+        for island, root in roots.items():
+            for rank in range(5):
+                db.add(
+                    Program(
+                        id=f"i{island}_{rank}",
+                        code=f"x = {island}{rank}\n",
+                        correct=True,
+                        combined_score=0.9 - 0.1 * rank,
+                        generation=1,
+                        parent_id=root,
+                    )
+                )
+
+        # Destinations are drawn at random, so allow several rounds
+        for generation in range(10, 210, 10):
+            assert db.island_manager.perform_migration(generation)
+        moves = {
+            (move["from"], move["to"])
+            for program in db.get_all_programs()
+            for move in program.migration_history
+        }
+        assert any(source == spawned for source, _ in moves)
+        assert any(dest == spawned for _, dest in moves)
+    finally:
+        db.close()
+
+
+def test_single_island_does_not_migrate(tmp_path):
+    db = ProgramDatabase(
+        config=DatabaseConfig(
+            db_path=str(tmp_path / "migration.db"), num_islands=1, migration_rate=0.5
+        )
+    )
+    try:
+        for i in range(4):
+            db.add(
+                Program(
+                    id=f"p{i}",
+                    code=f"x = {i}\n",
+                    correct=True,
+                    combined_score=0.1 * i,
+                    generation=i,
+                    parent_id="p0" if i else None,
+                )
+            )
+        assert not db.island_manager.perform_migration(current_generation=10)
+    finally:
+        db.close()

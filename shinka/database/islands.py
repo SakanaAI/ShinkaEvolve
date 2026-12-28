@@ -234,12 +234,15 @@ class ElitistMigrationStrategy(IslandMigrationStrategy):
             return self._move_island_programs(current_generation)
 
     def _move_island_programs(self, current_generation: int) -> bool:
-        num_islands = getattr(self.config, "num_islands", 0)
         migration_rate = getattr(self.config, "migration_rate", 0.1)
         island_elitism = getattr(self.config, "island_elitism", True)
 
-        if num_islands < 2 or migration_rate <= 0:
+        if migration_rate <= 0:
             return False  # No migration needed
+
+        islands = self._get_islands()
+        if len(islands) < 2:
+            return False  # No other island to migrate to
 
         logger.info(f"Performing island migration at generation {current_generation}")
 
@@ -252,7 +255,7 @@ class ElitistMigrationStrategy(IslandMigrationStrategy):
         planned_migrations: List[Tuple[str, int]] = []
 
         # For each island, select migrants to move
-        for source_idx in range(num_islands):
+        for source_idx in islands:
             # Count programs in this island
             self.cursor.execute(
                 "SELECT COUNT(*) FROM programs WHERE island_idx = ?",
@@ -267,7 +270,7 @@ class ElitistMigrationStrategy(IslandMigrationStrategy):
             num_migrants = max(1, int(island_size * migration_rate))
 
             # Select destination islands (all except source)
-            dest_islands = [i for i in range(num_islands) if i != source_idx]
+            dest_islands = [i for i in islands if i != source_idx]
             if not dest_islands:
                 continue
 
@@ -291,7 +294,7 @@ class ElitistMigrationStrategy(IslandMigrationStrategy):
 
         # Move each unique migrant to a new island
         for migrant_id, source_idx in planned_migrations:
-            dest_islands = [i for i in range(num_islands) if i != source_idx]
+            dest_islands = [i for i in islands if i != source_idx]
             dest_idx = random.choice(dest_islands)
             self._migrate_program(migrant_id, source_idx, dest_idx, current_generation)
             migrations_summary[source_idx][dest_idx].append(migrant_id)
@@ -306,6 +309,19 @@ class ElitistMigrationStrategy(IslandMigrationStrategy):
         )
         logger.info(f"Migration complete. Migrated {total_migrated} programs.")
         return total_migrated > 0
+
+    def _get_islands(self) -> List[int]:
+        """Get the configured islands and those spawned during the run.
+
+        Spawned islands are numbered from num_islands up, so the config alone
+        does not cover them.
+        """
+        num_islands = getattr(self.config, "num_islands", 0)
+        self.cursor.execute(
+            "SELECT DISTINCT island_idx FROM programs WHERE island_idx IS NOT NULL"
+        )
+        existing = {row["island_idx"] for row in self.cursor.fetchall()}
+        return sorted(existing.union(range(num_islands)))
 
     def _select_migrants(
         self,
