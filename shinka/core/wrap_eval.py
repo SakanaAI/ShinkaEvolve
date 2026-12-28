@@ -481,13 +481,22 @@ def run_shinka_eval(
             for k, v_default in DEFAULT_METRICS_ON_ERROR.items()
         }
         if validate_fn:
-            metrics.setdefault("num_valid_runs", 0)
-            # Best guess for invalid runs if an exception occurs mid-evaluation
+            # Best guess for invalid runs if an exception occurs mid-evaluation.
+            # The predefined defaults already contain these keys, so setdefault()
+            # cannot fill them in; only keep values the caller supplied through
+            # default_metrics_on_error and compute the rest.
             num_potential_runs = num_runs
             if all_run_results is not None:
                 num_potential_runs = len(all_run_results)
-            metrics.setdefault("num_invalid_runs", num_potential_runs)
-            metrics.setdefault("all_validation_errors", [str(e)])
+            computed_defaults = {
+                "num_valid_runs": 0,
+                "num_invalid_runs": num_potential_runs,
+                "all_validation_errors": [str(e)],
+            }
+            caller_defaults = default_metrics_on_error or {}
+            for key, value in computed_defaults.items():
+                if key not in caller_defaults:
+                    metrics[key] = value
 
         first_error_message = str(e)
         overall_correct_flag = False
