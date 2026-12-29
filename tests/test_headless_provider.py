@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from shinka.cli import run as cli_run
+from shinka.edit import apply_diff_patch
 from shinka.llm.client import get_async_client_llm, get_client_llm
 from shinka.llm.kwargs import sample_model_kwargs
 from shinka.llm.providers import headless
@@ -240,6 +241,47 @@ def test_query_headless_accepts_nested_cost_usage(tmp_path, monkeypatch):
     assert result.input_tokens == 1
     assert result.output_tokens == 2
     assert result.thinking_tokens == 3
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_query_headless_keeps_blank_lines_in_the_reply(
+    tmp_path, monkeypatch, use_async
+):
+    original = "def helper():\n    return 0.0\n\ndef score():\n    return helper()\n"
+    reply = (
+        "<DIFF>\n<<<<<<< SEARCH\n"
+        f"{original}"
+        "=======\n"
+        f"{original.replace('0.0', '1.0')}"
+        ">>>>>>> REPLACE\n</DIFF>"
+    )
+    script = tmp_path / "blank_lines_headless.py"
+    script.write_text(
+        f"print({reply!r})\n"
+        "print()\n"
+        """print('{"usage": {"input_tokens": 1, "output_tokens": 1}}')\n"""
+        "print()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SHINKA_HEADLESS_COMMAND", _fake_headless_command(script))
+    query_args = (None, "headless/codex", "user request", "system instructions", [])
+    query_kwargs = {"output_model": None, "headless_work_dir": str(tmp_path)}
+
+    if use_async:
+        result = asyncio.run(query_headless_async(*query_args, **query_kwargs))
+    else:
+        result = query_headless(*query_args, **query_kwargs)
+
+    assert result.content == reply
+    updated, num_applied, _, error, _, _ = apply_diff_patch(
+        patch_str=result.content,
+        original_str=f"# EVOLVE-BLOCK-START\n{original}# EVOLVE-BLOCK-END\n",
+        language="python",
+        verbose=False,
+    )
+    assert error is None
+    assert num_applied == 1
+    assert "return 1.0" in updated
 
 
 def test_headless_usage_only_result_retains_charge(tmp_path, monkeypatch):
