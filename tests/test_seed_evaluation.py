@@ -480,7 +480,7 @@ def test_incorrect_seed_with_nonfinite_score_can_be_formatted(
     )
 
     prompt = construct_individual_program_msg(seed, include_text_feedback=True)
-    assert "Combined score to maximize: 0.00" in prompt
+    assert "Combined score to maximize: 0.0\n" in prompt
     assert "invalid output" in prompt
     assert needs_fix
     assert seed.combined_score == 0.0

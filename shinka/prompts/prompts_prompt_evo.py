@@ -171,13 +171,10 @@ def format_top_programs(
     for i, prog in enumerate(programs, 1):
         program_str = f"## Program {i}\n\n"
         program_str += f"```{language}\n{prog.code}\n```\n\n"
-        program_str += f"**Score**: {prog.combined_score:.4f}\n"
+        program_str += f"**Score**: {prog.combined_score}\n"
 
         if prog.public_metrics:
-            metrics_str = ", ".join(
-                f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}"
-                for k, v in prog.public_metrics.items()
-            )
+            metrics_str = ", ".join(f"{k}={v}" for k, v in prog.public_metrics.items())
             program_str += f"**Metrics**: {metrics_str}\n"
 
         if include_text_feedback and prog.text_feedback:
