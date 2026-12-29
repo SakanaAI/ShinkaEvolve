@@ -133,7 +133,7 @@ def plot_evals_performance(
         )
 
         cumulative_meta_cost = (
-            df["meta_cost"].cumsum().bfill() if "meta_cost" in df.columns else 0
+            df["meta_cost"].fillna(0).cumsum() if "meta_cost" in df.columns else 0
         )
 
         # Sum all costs together
