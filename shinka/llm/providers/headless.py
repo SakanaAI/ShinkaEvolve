@@ -341,7 +341,8 @@ def _numeric_values(value: Any) -> list[float]:
 
 
 def _parse_stdout(stdout: str) -> tuple[str, dict[str, Any]]:
-    lines = [line for line in stdout.splitlines() if line.strip()]
+    # Keep blank lines inside the reply: SEARCH blocks and strings need them.
+    lines = stdout.strip().splitlines()
     if not lines:
         raise ValueError("Headless stdout was empty.")
 
