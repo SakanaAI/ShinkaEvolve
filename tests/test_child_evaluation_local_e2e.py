@@ -1,6 +1,7 @@
 """Child results from real local evaluator processes are validated end to end."""
 
 import asyncio
+import re
 import time
 from pathlib import Path
 from textwrap import dedent
@@ -61,9 +62,14 @@ CASES = {
         "import signal; os.kill(os.getpid(), signal.SIGKILL)",
         False,
         0.0,
-        "exited with status -9",
+        r"; the evaluation job exited with status -9\Z",
     ),
-    "exit-before-results": ("sys.exit()", False, 0.0, "exited with status 0"),
+    "exit-before-results": (
+        "sys.exit()",
+        False,
+        0.0,
+        r"; the evaluation job exited with status 0\Z",
+    ),
     "infinite-score": (
         """
         (results / 'metrics.json').write_text('{"combined_score": Infinity}')
@@ -114,7 +120,7 @@ def test_local_child_evaluation_is_validated(
             (child,) = children(sync_db)
             assert bool(child.correct) is correct
             assert child.combined_score == score
-            assert diagnostic in child.text_feedback
+            assert re.search(diagnostic, child.text_feedback)
             assert child.metadata.get("evaluation_failed", False) is not correct
             assert child.metadata["source_job_id"].startswith(
                 f"ProcessWithLogging(PID: {handle.pid})|gen=1|"

@@ -59,7 +59,7 @@ def validate_evaluation_results(
     if results.get("evaluation_error"):
         problem = results["evaluation_error"]
         if exit_status is not None:
-            problem += f"; the evaluator exited with status {exit_status}"
+            problem += f"; the evaluation job exited with status {exit_status}"
         raise ValueError(problem)
     correctness = results.get("correct")
     if not isinstance(correctness, dict) or not isinstance(

@@ -187,6 +187,8 @@ def test_rejected_child_results_keep_the_evaluators_feedback(
             assert child.metadata["evaluation_failed"] is True
             assert child.text_feedback.startswith("Program evaluation failed: ")
             assert "on case 7" in child.text_feedback
+            # This job has no exit status, as after a Slurm job.
+            assert "status" not in child.text_feedback
 
     asyncio.run(run())
 
