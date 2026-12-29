@@ -1,6 +1,7 @@
 """Child results from real local evaluator processes are validated end to end."""
 
 import asyncio
+import os
 import re
 import time
 from pathlib import Path
@@ -58,11 +59,12 @@ CASES = {
         0.0,
         "exited with status 3",
     ),
-    "killed-before-results": (
+    "killed-before-results": pytest.param(
         "import signal; os.kill(os.getpid(), signal.SIGKILL)",
         False,
         0.0,
         r"correct\.json; the evaluation job exited with status -9\Z",
+        marks=pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals"),
     ),
     "infinite-score": (
         """
