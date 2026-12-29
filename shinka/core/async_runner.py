@@ -2531,14 +2531,8 @@ class ShinkaEvolveRunner:
                     )
                     if output_limit_error:
                         break
-                    if attempt < self.evo_config.max_patch_attempts - 1:
-                        user_msg = (
-                            "The previous response was empty. Please try again "
-                            "and provide the full code."
-                        )
-                        continue
-                    else:
-                        break
+                    # Nothing was answered: the next attempt sends the same request.
+                    continue
 
                 # Extract code using language-specific markers
                 initial_code = extract_between(
@@ -4347,11 +4341,8 @@ class ShinkaEvolveRunner:
 
                     if output_limit_error:
                         break
-                    if patch_attempt < self.evo_config.max_patch_attempts - 1:
-                        patch_msg = "The previous fix attempt failed. Try again."
-                        continue
-                    else:
-                        break
+                    # Nothing was answered: the next attempt sends the same request.
+                    continue
 
                 patch_name = extract_between(
                     response.content, "<NAME>", "</NAME>", False
@@ -4614,11 +4605,8 @@ class ShinkaEvolveRunner:
 
                     if output_limit_error:
                         break
-                    if patch_attempt < self.evo_config.max_patch_attempts - 1:
-                        patch_msg = "The previous attempt failed. Try again."
-                        continue
-                    else:
-                        break
+                    # Nothing was answered: the next attempt sends the same request.
+                    continue
 
                 # Extract patch name and description from LLM response
                 patch_name = extract_between(
