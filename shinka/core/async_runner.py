@@ -6032,17 +6032,30 @@ class ShinkaEvolveRunner:
                 await self._apply_persisted_program_side_effects(persisted_event)
                 self._record_progress()
             except Exception as e:
-                # A transient maintenance failure must not silently drop the
-                # program's archive/island updates. Use the same retry queue as
-                # failed inline side effects.
-                self._queue_failed_db_job(
-                    persisted_event.job,
-                    log_prefix="❌ APPLY ERROR:",
-                    error_message=(
-                        f"Side effects failed for job {persisted_event.job.job_id} "
-                        f"(gen {persisted_event.job.generation}): {e}"
-                    ),
-                )
+                metadata = persisted_event.program.metadata or {}
+                if metadata.get("postprocess_db_maintenance_applied") is True:
+                    # The row is already maintained; replaying the remaining
+                    # side effects would count the program twice.
+                    logger.error(
+                        "❌ APPLY ERROR: Side effects for job %s (gen %s) are "
+                        "incomplete: %s",
+                        persisted_event.job.job_id,
+                        persisted_event.job.generation,
+                        e,
+                    )
+                else:
+                    # A transient maintenance failure must not silently drop the
+                    # program's archive/island updates. Use the same retry queue
+                    # as failed inline side effects.
+                    self._queue_failed_db_job(
+                        persisted_event.job,
+                        log_prefix="❌ APPLY ERROR:",
+                        error_message=(
+                            f"Side effects failed for job "
+                            f"{persisted_event.job.job_id} "
+                            f"(gen {persisted_event.job.generation}): {e}"
+                        ),
+                    )
             finally:
                 self._background_side_effects_busy_count = max(
                     0,
