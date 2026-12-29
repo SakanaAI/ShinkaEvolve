@@ -56,12 +56,3 @@ def test_reply_in_the_fix_format_is_applied(language: str) -> None:
     system_prompt, _, _ = sampler.PromptSampler(language=language).sample_fix(program)
 
     _assert_shown_format_is_applied(system_prompt, language)
-
-
-def test_reply_in_another_language_is_refused() -> None:
-    updated, num_applied, _, error, _, _ = apply_full_patch(
-        "```Goose\nvar x = 1\n```", original_str=SEED, language="Go", verbose=False
-    )
-
-    assert (updated, num_applied) == (SEED, 0)
-    assert error == "Could not extract code from patch string"

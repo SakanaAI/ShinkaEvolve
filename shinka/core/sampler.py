@@ -20,7 +20,6 @@ from shinka.prompts import (
 )
 from shinka.prompts.prompts_init import INIT_SYSTEM_MSG, INIT_USER_MSG
 from shinka.defaults import default_patch_type_probs, default_patch_types
-from shinka.utils.languages import get_code_fence_languages
 import logging
 
 logger = logging.getLogger(__name__)
@@ -45,8 +44,6 @@ class PromptSampler:
 
         self.task_sys_msg = task_sys_msg
         self.language = language
-        # The parser refuses a reply tagged "Go", so the formats show "go".
-        self.reply_tag = get_code_fence_languages(language)[0]
         self.patch_types = patch_types
         self.patch_type_probs = patch_type_probs
         # Check if probabilities sum to 1.0 w. tolerance for errors
@@ -61,6 +58,11 @@ class PromptSampler:
         self.context_builder = InspirationContextBuilder(
             sort_order=inspiration_sort_order
         )
+
+    @property
+    def _reply_tag(self) -> str:
+        """The parser refuses a reply tagged "Go", so the formats show "go"."""
+        return self.language.strip().lower()
 
     def initial_program_prompt(self) -> Tuple[str, str]:
         """Generate the prompt for the initial program."""
@@ -143,9 +145,9 @@ class PromptSampler:
             # Randomly sample from different full rewrite variants
             full_variant_idx = np.random.randint(0, len(FULL_SYS_FORMATS))
             selected_format = FULL_SYS_FORMATS[full_variant_idx]
-            sys_msg += selected_format.format(language=self.reply_tag)
+            sys_msg += selected_format.format(language=self._reply_tag)
         elif patch_type == "cross":
-            sys_msg += CROSS_SYS_FORMAT.format(language=self.reply_tag)
+            sys_msg += CROSS_SYS_FORMAT.format(language=self._reply_tag)
 
         # Build sorted inspiration context (combines archive + top-k)
         sorted_inspirations = self.context_builder.build_context(
@@ -236,7 +238,7 @@ class PromptSampler:
         else:
             sys_msg = self.task_sys_msg
 
-        sys_msg += FIX_SYS_FORMAT.format(language=self.reply_tag)
+        sys_msg += FIX_SYS_FORMAT.format(language=self._reply_tag)
 
         # Build eval history from ancestor inspirations (already chronological)
         if ancestor_inspirations and len(ancestor_inspirations) > 0:
