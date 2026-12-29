@@ -92,7 +92,7 @@ Expect artifacts like run log, generation folders, and SQLite DBs.
 - Unless the user explicitly wants a fresh run/fork, keep the same `--results_dir` for follow-up batches.
 - `--num_generations` and `evo.max_api_costs` are totals for the whole run, not per batch. After a batch of 40, `--num_generations 60` adds 20. A budget must cover what the run has already spent plus the new batch.
 - Repeat the options of the previous batch that should stay, such as the models, because Shinka does not reload them.
-- With `evo.evolve_prompts=true`, a continued run uses its stored prompts and ignores a new `evo.task_sys_msg`. To apply the user's feedback, run the next batch without `evo.evolve_prompts=true`.
+- With `evo.evolve_prompts=true`, a continued run uses its stored prompts for normal proposals, not a new `evo.task_sys_msg`. Pass `--set evo.evolve_prompts=false` in the next batch so that the user's feedback reaches them.
 
 Example next-batch command with feedback-driven prompt:
 ```bash

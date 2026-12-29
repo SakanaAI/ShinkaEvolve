@@ -22,6 +22,7 @@ results = pathlib.Path(parser.parse_args().results_dir)
 (results / "metrics.json").write_text(json.dumps({"combined_score": 3.0}))
 (results / "correct.json").write_text(json.dumps({"correct": True}))
 """
+INITIAL_PROGRAM = "# EVOLVE-BLOCK-START\nx = 1\n# EVOLVE-BLOCK-END\n"
 
 INITIAL_PROGRAM_ONLY = {
     "num_generations": 1,
@@ -40,9 +41,7 @@ def test_run_evo_template_evaluates_the_initial_program(
     scripts = ROOT / "skills" / skill / "scripts"
     shutil.copy(scripts / "run_evo.py", tmp_path)
     (tmp_path / "evaluate.py").write_text(EVALUATOR, encoding="utf-8")
-    (tmp_path / "initial.py").write_text(
-        "# EVOLVE-BLOCK-START\nx = 1\n# EVOLVE-BLOCK-END\n", encoding="utf-8"
-    )
+    (tmp_path / "initial.py").write_text(INITIAL_PROGRAM, encoding="utf-8")
     config = yaml.safe_load((scripts / "shinka.yaml").read_text(encoding="utf-8"))
     config["evo_config"] |= INITIAL_PROGRAM_ONLY
     (tmp_path / "shinka.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
@@ -82,8 +81,8 @@ def _arguments_from_bash(command: str) -> list[str]:
 def test_the_next_batch_changes_only_the_total_and_the_prompt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "evaluate.py").touch()
-    (tmp_path / "initial.py").touch()
+    (tmp_path / "evaluate.py").write_text(EVALUATOR, encoding="utf-8")
+    (tmp_path / "initial.py").write_text(INITIAL_PROGRAM, encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     runner = Mock()
     monkeypatch.setattr(cli_run, "ShinkaEvolveRunner", runner)
@@ -94,7 +93,8 @@ def test_the_next_batch_changes_only_the_total_and_the_prompt(
 
     first, second = (call.kwargs for call in runner.call_args_list)
     old, new = first["evo_config"], second["evo_config"]
-    assert new.num_generations > old.num_generations
+    # The skill and docs/agentic_usage.md both say that this batch adds 20.
+    assert new.num_generations == old.num_generations + 20
     assert new.task_sys_msg != old.task_sys_msg
     # Shinka reloads no option, so the next batch has to repeat all the others.
     new.num_generations, new.task_sys_msg = old.num_generations, old.task_sys_msg
