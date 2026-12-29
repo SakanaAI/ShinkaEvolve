@@ -6032,11 +6032,16 @@ class ShinkaEvolveRunner:
                 await self._apply_persisted_program_side_effects(persisted_event)
                 self._record_progress()
             except Exception as e:
-                logger.error(
-                    "❌ APPLY ERROR: Side effects failed for job %s (gen %s): %s",
-                    persisted_event.job.job_id,
-                    persisted_event.job.generation,
-                    e,
+                # A transient maintenance failure must not silently drop the
+                # program's archive/island updates. Use the same retry queue as
+                # failed inline side effects.
+                self._queue_failed_db_job(
+                    persisted_event.job,
+                    log_prefix="❌ APPLY ERROR:",
+                    error_message=(
+                        f"Side effects failed for job {persisted_event.job.job_id} "
+                        f"(gen {persisted_event.job.generation}): {e}"
+                    ),
                 )
             finally:
                 self._background_side_effects_busy_count = max(
