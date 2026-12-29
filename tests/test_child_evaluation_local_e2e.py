@@ -1,6 +1,8 @@
 """Child results from real local evaluator processes are validated end to end."""
 
 import asyncio
+import os
+import re
 import time
 from pathlib import Path
 from textwrap import dedent
@@ -45,7 +47,7 @@ CASES = {
         """,
         False,
         0.0,
-        "Metrics file not found",
+        r"Metrics file not found at .*; the evaluation job exited with status 0\Z",
     ),
     "crash-after-correct-result": (
         """
@@ -56,6 +58,13 @@ CASES = {
         False,
         0.0,
         "exited with status 3",
+    ),
+    "killed-before-results": pytest.param(
+        "import signal; os.kill(os.getpid(), signal.SIGKILL)",
+        False,
+        0.0,
+        r"correct\.json; the evaluation job exited with status -9\Z",
+        marks=pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals"),
     ),
     "infinite-score": (
         """
@@ -107,7 +116,7 @@ def test_local_child_evaluation_is_validated(
             (child,) = children(sync_db)
             assert bool(child.correct) is correct
             assert child.combined_score == score
-            assert diagnostic in child.text_feedback
+            assert re.search(diagnostic, child.text_feedback)
             assert child.metadata.get("evaluation_failed", False) is not correct
             assert child.metadata["source_job_id"].startswith(
                 f"ProcessWithLogging(PID: {handle.pid})|gen=1|"
