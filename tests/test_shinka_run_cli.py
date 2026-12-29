@@ -291,6 +291,51 @@ def test_shinka_run_prefers_python_over_go_initial(tmp_path):
     assert cli_run._detect_initial_program(task_dir) == task_dir / "initial.py"
 
 
+def test_shinka_run_ignores_initial_directories(tmp_path):
+    (tmp_path / "initial.py").mkdir()
+    initial = tmp_path / "initial.rs"
+    initial.write_text("fn run() {}", encoding="utf-8")
+
+    assert cli_run._detect_initial_program(tmp_path) == initial
+
+
+def test_shinka_run_applies_priority_to_uppercase_suffix(tmp_path):
+    initial = tmp_path / "initial.PY"
+    initial.write_text("def run(): pass", encoding="utf-8")
+    (tmp_path / "initial.json").write_text("{}", encoding="utf-8")
+
+    assert cli_run._detect_initial_program(tmp_path) == initial
+    assert cli_run._infer_language(initial) == "python"
+
+
+def test_shinka_run_requires_initial_file_not_directory(tmp_path):
+    (tmp_path / "initial.py").mkdir()
+
+    with pytest.raises(FileNotFoundError, match=r"No initial\.<ext> found"):
+        cli_run._detect_initial_program(tmp_path)
+
+
+def test_shinka_run_prefers_canonical_suffix_when_priorities_tie(tmp_path):
+    initial = tmp_path / "initial.py"
+    initial.write_text("def run(): pass", encoding="utf-8")
+    alternate = tmp_path / "initial.PY"
+    if alternate.exists():
+        pytest.skip("filesystem does not distinguish filename case")
+    alternate.write_text("def run(): pass", encoding="utf-8")
+
+    assert cli_run._detect_initial_program(tmp_path) == initial
+
+
+def test_shinka_run_preserves_order_for_unsupported_suffixes(tmp_path):
+    initial = tmp_path / "initial.ZZ"
+    initial.write_text("", encoding="utf-8")
+    (tmp_path / "initial.aaa").write_text("", encoding="utf-8")
+
+    assert cli_run._detect_initial_program(tmp_path) == initial
+    with pytest.raises(ValueError, match=r"Unsupported initial program extension '\.zz'"):
+        cli_run._infer_language(initial)
+
+
 def test_shinka_run_parses_json_overrides(tmp_path, monkeypatch):
     _reset_dummy_runner()
     task_dir = _make_task_dir(tmp_path)

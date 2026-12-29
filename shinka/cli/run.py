@@ -343,15 +343,17 @@ def _parse_overrides(
 
 
 def _detect_initial_program(task_dir: Path) -> Path:
-    candidates = sorted(task_dir.glob("initial.*"))
+    candidates = sorted(path for path in task_dir.glob("initial.*") if path.is_file())
     if not candidates:
         raise FileNotFoundError(f"No initial.<ext> found in task dir: {task_dir}")
     sorted_candidates = sorted(
         candidates,
         key=lambda path: (
-            INITIAL_EXTENSION_PRIORITY.index(path.suffix)
-            if path.suffix in INITIAL_EXTENSION_PRIORITY
+            INITIAL_EXTENSION_PRIORITY.index(path.suffix.lower())
+            if path.suffix.lower() in INITIAL_EXTENSION_PRIORITY
             else len(INITIAL_EXTENSION_PRIORITY),
+            path.suffix.lower() in INITIAL_EXTENSION_PRIORITY
+            and path.suffix != path.suffix.lower(),
             path.name,
         ),
     )
