@@ -93,9 +93,8 @@ def test_the_next_batch_changes_only_the_total_and_the_prompt(
 
     first, second = (call.kwargs for call in runner.call_args_list)
     old, new = first["evo_config"], second["evo_config"]
-    # The skill and docs/agentic_usage.md both say that this batch adds 20.
     assert new.num_generations == old.num_generations + 20
-    assert new.task_sys_msg != old.task_sys_msg
+    assert new.task_sys_msg == "<new system prompt derived from user feedback>"
     # Shinka reloads no option, so the next batch has to repeat all the others.
     new.num_generations, new.task_sys_msg = old.num_generations, old.task_sys_msg
     assert second == first
