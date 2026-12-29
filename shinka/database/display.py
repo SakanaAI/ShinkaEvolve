@@ -225,8 +225,7 @@ class DatabaseDisplay:
         # Calculate scores, compute time, etc. from metadata of all programs
         total_compute_time = 0
         avg_score = 0.0
-        best_score = 0.0  # Initialize best_score
-        num_with_scores = 0
+        best_score: Optional[float] = None  # Best score of a correct program
         all_scores = []
         stored_generations = set()
         island_copies = 0
@@ -257,9 +256,8 @@ class DatabaseDisplay:
                     score = float(row["combined_score"])
                     avg_score += score
                     # Only update best_score for correct programs
-                    if row["correct"] and score > best_score:
+                    if row["correct"] and (best_score is None or score > best_score):
                         best_score = score
-                    num_with_scores += 1
                     all_scores.append(score)
         # Table 1: Summary Table
         summary_table = RichTable(
@@ -275,7 +273,7 @@ class DatabaseDisplay:
         summary_table.add_row(
             "Overall Best Score",
             f"[bold cyan]{best_score:.2f}[/bold cyan]"
-            if num_with_scores > 0
+            if best_score is not None
             else "[dim]N/A[/dim]",
         )
 

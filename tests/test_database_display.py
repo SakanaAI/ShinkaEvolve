@@ -1,7 +1,10 @@
+import io
+import re
 import sqlite3
 
 from rich.console import Console
 
+from shinka.database import DatabaseConfig, Program, ProgramDatabase
 from shinka.database.display import DatabaseDisplay
 
 
@@ -86,3 +89,41 @@ def test_print_summary_shows_total_programs_as_stored_over_target():
     assert "1 / 100" in output
 
     conn.close()
+
+
+def _overall_best_score(tmp_path, *programs):
+    """The "Overall Best Score" value of the closing summary of a real database."""
+    database = ProgramDatabase(
+        config=DatabaseConfig(db_path=str(tmp_path / "programs.sqlite"), num_islands=1),
+        embedding_model="",
+    )
+    try:
+        for generation, (score, correct) in enumerate(programs):
+            database.add(
+                Program(
+                    id=f"p{generation}",
+                    code=f"x = {generation}\n",
+                    generation=generation,
+                    parent_id="p0" if generation else None,
+                    correct=correct,
+                    combined_score=score,
+                )
+            )
+        output = io.StringIO()
+        database.print_summary(
+            console=Console(file=output, color_system=None, width=200)
+        )
+    finally:
+        database.close()
+    match = re.search(r"Overall Best Score\W+?(-?[0-9.]+|N/A)", output.getvalue())
+    assert match, output.getvalue()
+    return match.group(1)
+
+
+def test_print_summary_shows_a_negative_best_score(tmp_path):
+    # A task that minimizes an error returns the negated error as its score.
+    assert _overall_best_score(tmp_path, (-3.0, True), (-1.5, True)) == "-1.50"
+
+
+def test_print_summary_has_no_best_score_without_a_correct_program(tmp_path):
+    assert _overall_best_score(tmp_path, (4.0, False), (-2.0, False)) == "N/A"
