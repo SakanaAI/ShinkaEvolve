@@ -46,7 +46,7 @@ CASES = {
         """,
         False,
         0.0,
-        "Metrics file not found",
+        r"Metrics file not found at .*; the evaluation job exited with status 0\Z",
     ),
     "crash-after-correct-result": (
         """
@@ -62,13 +62,7 @@ CASES = {
         "import signal; os.kill(os.getpid(), signal.SIGKILL)",
         False,
         0.0,
-        r"; the evaluation job exited with status -9\Z",
-    ),
-    "exit-before-results": (
-        "sys.exit()",
-        False,
-        0.0,
-        r"; the evaluation job exited with status 0\Z",
+        r"correct\.json; the evaluation job exited with status -9\Z",
     ),
     "infinite-score": (
         """
