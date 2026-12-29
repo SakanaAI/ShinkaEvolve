@@ -32,7 +32,7 @@ async def main(config_path: str):
         debug=False,
         verbose=True,
     )
-    await runner.run()
+    await runner.run_async()
 
 
 if __name__ == "__main__":
