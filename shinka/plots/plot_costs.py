@@ -42,22 +42,22 @@ def plot_costs(
     cumulative_api_cost = (
         df["api_costs"].cumsum().bfill()
         if "api_costs" in df.columns
-        else pd.Series([0] * len(df))
+        else pd.Series([0] * len(df), index=df.index)
     )
     cumulative_embed_cost = (
         df["embed_cost"].cumsum().bfill()
         if "embed_cost" in df.columns
-        else pd.Series([0] * len(df))
+        else pd.Series([0] * len(df), index=df.index)
     )
     cumulative_novelty_cost = (
         df["novelty_cost"].cumsum().bfill()
         if "novelty_cost" in df.columns
-        else pd.Series([0] * len(df))
+        else pd.Series([0] * len(df), index=df.index)
     )
     cumulative_meta_cost = (
         df["meta_cost"].fillna(0).cumsum().bfill()
         if "meta_cost" in df.columns
-        else pd.Series([0] * len(df))
+        else pd.Series([0] * len(df), index=df.index)
     )
 
     # Calculate total cumulative cost
