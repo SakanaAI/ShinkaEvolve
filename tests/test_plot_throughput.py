@@ -9,6 +9,7 @@ from shinka.plots import (
     plot_normalized_occupancy_over_time,
 )
 from shinka.plots.plot_throughput import (
+    _coerce_time_series,
     _compute_occupancy_series,
     _prepare_pool_runtime_data,
 )
@@ -290,3 +291,26 @@ def test_plot_normalized_occupancy_over_time_adds_reference_line():
     assert ax.get_legend()._loc == 9
     assert {text.get_fontsize() for text in ax.get_legend().get_texts()} == {10.0}
     assert ax.get_legend().get_bbox_to_anchor()._bbox.y0 < 0
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("tz", [None, "UTC", "Asia/Tokyo"])
+def test_coerce_time_series_preserves_datetime_resolution(unit: str, tz: str | None):
+    epoch_seconds = [1700000000.0, 1700000010.5, None]
+    if tz is None:
+        series = pd.Series(pd.to_datetime(epoch_seconds, unit="s")).astype(
+            f"datetime64[{unit}]"
+        )
+    else:
+        series = (
+            pd.Series(pd.to_datetime(epoch_seconds, unit="s", utc=True))
+            .dt.tz_convert(tz)
+            .dt.as_unit(unit)
+        )
+
+    coerced = _coerce_time_series(series)
+
+    assert coerced.dtype == "float64"
+    assert coerced.iloc[0] == pytest.approx(1700000000.0)
+    assert coerced.iloc[1] == pytest.approx(1700000010.5)
+    assert pd.isna(coerced.iloc[2])

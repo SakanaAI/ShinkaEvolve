@@ -104,7 +104,12 @@ OPTIONAL_NUMERIC_COLUMNS: tuple[str, ...] = (
 
 def _coerce_time_series(series: pd.Series) -> pd.Series:
     if pd.api.types.is_datetime64_any_dtype(series):
-        return series.astype("int64").astype(float) / 1_000_000_000.0
+        naive = (
+            series.dt.tz_convert("UTC").dt.tz_localize(None)
+            if series.dt.tz is not None
+            else series
+        )
+        return (naive - pd.Timestamp("1970-01-01")) / pd.Timedelta(seconds=1)
     return pd.to_numeric(series, errors="coerce")
 
 
