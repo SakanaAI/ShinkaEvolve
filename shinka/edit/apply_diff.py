@@ -63,17 +63,21 @@ def _mutable_ranges(text: str) -> list[tuple[int, int]]:
     for m in EVOLVE_END.finditer(text):
         markers.append((m.start(), "end"))  # mutable ends *before* END line
 
-    # Sort by position to handle both sequential and nested blocks
-    markers.sort(key=lambda x: x[0])
+    # Sort by position to handle both sequential and nested blocks; process a
+    # START before an END if they ever share the same offset.
+    markers.sort(key=lambda x: (x[0], 0 if x[1] == "start" else 1))
 
-    # Process in order using a stack for nesting support
-    spans = []
-    stack = []
+    # Process in order using a stack for nesting support, collapsing nested
+    # spans into their enclosing top-level range in document order.
+    spans: list[tuple[int, int]] = []
+    stack: list[int] = []
     for pos, marker_type in markers:
         if marker_type == "start":
             stack.append(pos)
         elif marker_type == "end" and stack:
             start = stack.pop()
+            while spans and spans[-1][0] >= start:
+                spans.pop()
             spans.append((start, pos))
 
     return spans
