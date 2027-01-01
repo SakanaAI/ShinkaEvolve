@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 from typing import Union, List, Optional, Tuple
 
 import numpy as np
@@ -291,9 +292,25 @@ class EmbeddingClient:
         if not new_embedding:  # Handle case where embedding fails
             return [], []
 
+        if isinstance(top_k, str):
+            if top_k != "random":
+                raise ValueError("top_k must be an int or 'random'")
+        elif isinstance(top_k, int) and not isinstance(top_k, bool):
+            if top_k <= 0:
+                return [], []
+        else:
+            raise ValueError("top_k must be an int or 'random'")
+        if not embeddings:
+            return [], []
+
         # define cosine similarity
         def cosine_similarity(a, b):
-            return np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b))
+            norm_a = float(np.linalg.norm(a))
+            norm_b = float(np.linalg.norm(b))
+            if norm_a == 0.0 or norm_b == 0.0:
+                return 0.0
+            sim = float(np.dot(a, b) / (norm_a * norm_b))
+            return sim if math.isfinite(sim) else 0.0
 
         # compute the cosine similarity between the new embed
         similarities = [
