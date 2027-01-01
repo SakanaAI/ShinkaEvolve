@@ -1,7 +1,8 @@
-from shinka.edit import apply_diff_patch, apply_full_patch
+from shinka.edit import apply_diff_patch, apply_full_patch, redact_immutable
 from shinka.edit.apply_diff import (
     _find_indented_match,
     _apply_indentation_to_replace,
+    _mutable_ranges,
     _strip_trailing_whitespace,
 )
 
@@ -1376,3 +1377,99 @@ def f(a):
         "    if a:\n            if a > 1:\n                x()\n    return 1"
         in updated_content
     )
+
+
+def test_nested_evolve_blocks_collapse_to_outer_mutable_range():
+    original = """# Header
+# EVOLVE-BLOCK-START
+outer_before = 1
+# EVOLVE-BLOCK-START
+inner = 2
+# EVOLVE-BLOCK-END
+outer_after = 3
+# EVOLVE-BLOCK-END
+# Footer
+"""
+    ranges = _mutable_ranges(original)
+
+    assert len(ranges) == 1
+    start, end = ranges[0]
+    assert original[start:end].startswith("\nouter_before = 1\n")
+    assert original[start:end].endswith("outer_after = 3\n")
+
+    # redact_immutable must not duplicate nested evolvable code.
+    evolvable = redact_immutable(original, no_state=True)
+    assert evolvable == original[start:end]
+
+    # Full patch without markers must treat the nested outer block as one region.
+    full_patch_no_markers = """```python
+outer_before = 10
+inner = 20
+outer_after = 30
+```"""
+    updated, num_applied, _, error, _, _ = apply_full_patch(
+        patch_str=full_patch_no_markers,
+        original_str=original,
+        language="python",
+        verbose=False,
+    )
+    assert error is None
+    assert num_applied == 1
+    assert updated == (
+        "# Header\n"
+        "# EVOLVE-BLOCK-START\n"
+        "outer_before = 10\n"
+        "inner = 20\n"
+        "outer_after = 30\n"
+        "# EVOLVE-BLOCK-END\n"
+        "# Footer\n"
+    )
+
+    # Full patch with matching nested markers must not duplicate outer lines.
+    full_patch_with_markers = """```python
+# Header
+# EVOLVE-BLOCK-START
+outer_before = 100
+# EVOLVE-BLOCK-START
+inner = 200
+# EVOLVE-BLOCK-END
+outer_after = 300
+# EVOLVE-BLOCK-END
+# Footer
+```"""
+    updated2, num_applied2, _, error2, _, _ = apply_full_patch(
+        patch_str=full_patch_with_markers,
+        original_str=original,
+        language="python",
+        verbose=False,
+    )
+    assert error2 is None
+    assert num_applied2 == 1
+    assert updated2.count("outer_before =") == 1
+    assert "outer_before = 100" in updated2
+    assert "inner = 200" in updated2
+    assert "outer_after = 300" in updated2
+    assert updated2.endswith("# Footer\n")
+
+
+def test_nested_and_sequential_evolve_blocks_preserve_document_order():
+    original = """# EVOLVE-BLOCK-START
+a = 1
+# EVOLVE-BLOCK-START
+b = 2
+# EVOLVE-BLOCK-END
+# EVOLVE-BLOCK-START
+c = 3
+# EVOLVE-BLOCK-END
+d = 4
+# EVOLVE-BLOCK-END
+# immutable
+# EVOLVE-BLOCK-START
+e = 5
+# EVOLVE-BLOCK-END
+"""
+    ranges = _mutable_ranges(original)
+    assert len(ranges) == 2
+    assert ranges[0][1] < ranges[1][0]
+    assert "d = 4" in original[ranges[0][0] : ranges[0][1]]
+    assert "e = 5" in original[ranges[1][0] : ranges[1][1]]
