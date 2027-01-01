@@ -530,20 +530,24 @@ class AsyncEmbeddingClient:
 
         try:
             loop = asyncio.get_event_loop()
-            if loop.is_running():
-                # We're already in an async context, can't use run_until_complete
-                raise RuntimeError(
-                    "Cannot call get_embedding from within async context. Use embed_async() instead."
-                )
-            return loop.run_until_complete(self.embed_async(code))
         except RuntimeError:
-            # Create new event loop if needed
+            loop = None
+
+        if loop is not None and loop.is_running():
+            raise RuntimeError(
+                "Cannot call get_embedding from within async context. Use embed_async() instead."
+            )
+
+        if loop is None or loop.is_closed():
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             try:
                 return loop.run_until_complete(self.embed_async(code))
             finally:
+                asyncio.set_event_loop(None)
                 loop.close()
+
+        return loop.run_until_complete(self.embed_async(code))
 
 
 def plot_2d_scatter(
