@@ -178,6 +178,52 @@ class SystemPromptSampler:
         return self.prompt_db.get_archive()
 
 
+def _normalize_patch_config(
+    patch_types: Optional[List[str]],
+    patch_type_probs: Optional[List[float]],
+) -> Tuple[List[str], List[float], bool]:
+    """Validate patch types and normalize matching sampling probabilities."""
+    if patch_types is None:
+        resolved_types = ["diff", "full"]
+    else:
+        resolved_types = list(patch_types)
+        if not resolved_types:
+            raise ValueError("patch_types must not be empty")
+        for p in resolved_types:
+            if p not in ("diff", "full"):
+                raise ValueError(f"Invalid patch type: {p}")
+
+    if patch_type_probs is None:
+        diff_count = resolved_types.count("diff")
+        full_count = resolved_types.count("full")
+        resolved_probs = [
+            0.7 / diff_count if p == "diff" else 0.3 / full_count
+            for p in resolved_types
+        ]
+    else:
+        resolved_probs = [float(p) for p in patch_type_probs]
+
+    if len(resolved_probs) != len(resolved_types):
+        raise ValueError(
+            "patch_type_probs must have the same length as patch_types"
+        )
+    if any(not np.isfinite(p) or p < 0.0 for p in resolved_probs):
+        raise ValueError(
+            "patch_type_probs must contain finite non-negative numbers"
+        )
+
+    prob_sum = float(sum(resolved_probs))
+    if prob_sum <= 0.0 or not np.isfinite(prob_sum):
+        raise ValueError("patch_type_probs must sum to a positive finite value")
+
+    normalized = False
+    if not np.isclose(prob_sum, 1.0, atol=1e-6):
+        resolved_probs = [p / prob_sum for p in resolved_probs]
+        normalized = True
+
+    return resolved_types, resolved_probs, normalized
+
+
 class SystemPromptEvolver:
     """
     Evolves system prompts using LLM-based mutation operators.
@@ -205,18 +251,10 @@ class SystemPromptEvolver:
         """
         self.llm_client = llm_client
 
-        for p in patch_types:
-            if p not in ["diff", "full"]:
-                raise ValueError(f"Invalid patch type: {p}")
-        if patch_types is None:
-            patch_types = ["diff", "full"]
-        if patch_type_probs is None:
-            patch_type_probs = [0.7, 0.3]
-
-        # Normalize probabilities
-        prob_sum = sum(patch_type_probs)
-        if not np.isclose(prob_sum, 1.0, atol=1e-6):
-            patch_type_probs = [p / prob_sum for p in patch_type_probs]
+        patch_types, patch_type_probs, normalized = _normalize_patch_config(
+            patch_types, patch_type_probs
+        )
+        if normalized:
             logger.warning("Prompt evolution probabilities normalized to sum to 1.0")
 
         self.patch_types = patch_types
@@ -471,15 +509,9 @@ class AsyncSystemPromptEvolver:
         """
         self.llm_client = llm_client
 
-        if patch_types is None:
-            patch_types = ["diff", "full"]
-        if patch_type_probs is None:
-            patch_type_probs = [0.7, 0.3]
-
-        # Normalize probabilities
-        prob_sum = sum(patch_type_probs)
-        if not np.isclose(prob_sum, 1.0, atol=1e-6):
-            patch_type_probs = [p / prob_sum for p in patch_type_probs]
+        patch_types, patch_type_probs, _ = _normalize_patch_config(
+            patch_types, patch_type_probs
+        )
 
         self.patch_types = patch_types
         self.patch_type_probs = patch_type_probs
