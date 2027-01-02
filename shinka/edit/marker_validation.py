@@ -44,39 +44,55 @@ def validate_evolve_markers(text: str, language: str) -> str | None:
     except ValueError:
         return None
 
-    lines = text.splitlines()
-    start_lines = [
-        (i, line) for i, line in enumerate(lines) if "EVOLVE-BLOCK-START" in line
-    ]
-    end_lines = [
-        (i, line) for i, line in enumerate(lines) if "EVOLVE-BLOCK-END" in line
-    ]
+    block_comments = has_block_comments(canonical)
+    has_start_marker = "EVOLVE-BLOCK-START" in text
+    has_end_marker = "EVOLVE-BLOCK-END" in text
 
-    errors: list[str] = []
+    if not block_comments and has_start_marker and has_end_marker:
+        return None
+
+    if not block_comments:
+        errors: list[str] = []
+        if not has_start_marker:
+            errors.append("No EVOLVE-BLOCK-START marker found in candidate.")
+        if not has_end_marker:
+            errors.append("No EVOLVE-BLOCK-END marker found in candidate.")
+        header = f"EVOLVE-BLOCK marker validation failed for language {canonical!r}:"
+        return "\n".join([header, *errors])
+
+    start_lines: list[tuple[int, str]] = []
+    end_lines: list[tuple[int, str]] = []
+    if has_start_marker or has_end_marker:
+        for i, line in enumerate(text.splitlines()):
+            if has_start_marker and "EVOLVE-BLOCK-START" in line:
+                start_lines.append((i, line))
+            if has_end_marker and "EVOLVE-BLOCK-END" in line:
+                end_lines.append((i, line))
+
+    errors = []
 
     if not start_lines:
         errors.append("No EVOLVE-BLOCK-START marker found in candidate.")
     if not end_lines:
         errors.append("No EVOLVE-BLOCK-END marker found in candidate.")
 
-    if has_block_comments(canonical):
-        expected_start, expected_end = get_evolve_marker_examples(canonical)
+    expected_start, expected_end = get_evolve_marker_examples(canonical)
 
-        for line_no, line in start_lines:
-            if not start_pat.match(line):
-                errors.append(
-                    _marker_error(
-                        line_no, line, "EVOLVE-BLOCK-START", expected_start, canonical
-                    )
+    for line_no, line in start_lines:
+        if not start_pat.match(line):
+            errors.append(
+                _marker_error(
+                    line_no, line, "EVOLVE-BLOCK-START", expected_start, canonical
                 )
+            )
 
-        for line_no, line in end_lines:
-            if not end_pat.match(line):
-                errors.append(
-                    _marker_error(
-                        line_no, line, "EVOLVE-BLOCK-END", expected_end, canonical
-                    )
+    for line_no, line in end_lines:
+        if not end_pat.match(line):
+            errors.append(
+                _marker_error(
+                    line_no, line, "EVOLVE-BLOCK-END", expected_end, canonical
                 )
+            )
 
     if errors:
         header = f"EVOLVE-BLOCK marker validation failed for language {canonical!r}:"

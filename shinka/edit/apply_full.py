@@ -1,7 +1,8 @@
+from functools import lru_cache
 import re
 from pathlib import Path
 from typing import Optional, Union
-from .apply_diff import write_git_diff, _mutable_ranges, EVOLVE_START, EVOLVE_END
+from .apply_diff import write_git_diff, EVOLVE_START, EVOLVE_END
 from .marker_validation import validate_evolve_markers
 from shinka.llm import extract_between
 from shinka.utils.languages import (
@@ -21,29 +22,45 @@ _REPLY_SECTION = re.compile(
     re.MULTILINE,
 )
 
+@lru_cache(maxsize=32)
+def _opening_fence_pattern(fence_tags: tuple[str, ...]) -> re.Pattern[str]:
+    tags = "|".join(re.escape(tag) for tag in fence_tags)
+    return re.compile(rf"(?:[ \t]*\r?\n)*[ ]{{0,3}}(`{{3,}})(?:{tags})[ \t]*\r?\n")
 
-def _code_section_block(section: str, fence_tags: tuple[str, ...]) -> Optional[str]:
+
+@lru_cache(maxsize=16)
+def _closing_fence_pattern(fence_width: int) -> re.Pattern[str]:
+    return re.compile(
+        rf"[ ]{{0,3}}`{{{fence_width},}}[ \t]*(?:\r?\n[ \t]*)*</CODE>[ \t]*\r?(?=\n|\Z)"
+    )
+
+
+def _code_section_block(
+    section: str, fence_tags: tuple[str, ...], start_offset: int = 0
+) -> Optional[str]:
     """Read a fenced rewrite from the text following the opening <CODE> tag.
 
     The program may contain code fences of its own (a Markdown document, a
     prompt in a string), so the first closing fence is not the end of it.
     """
-    tags = "|".join(re.escape(tag) for tag in fence_tags)
-    opening = re.match(
-        rf"(?:[ \t]*\r?\n)*[ ]{{0,3}}(`{{3,}})(?:{tags})[ \t]*\r?\n",
-        section,
-    )
+    opening = _opening_fence_pattern(fence_tags).match(section, start_offset)
     if opening is None:
         return None
 
     fence_width = len(opening.group(1))
-    body = section[opening.end() :]
-    closing = re.search(
-        rf"^[ ]{{0,3}}`{{{fence_width},}}[ \t]*(?:\r?\n[ \t]*)*</CODE>[ \t]*\r?$",
-        body,
-        re.MULTILINE,
-    )
-    return body[: closing.start()].strip() if closing else None
+    body_start = opening.end()
+    closing_pat = _closing_fence_pattern(fence_width)
+
+    # Search directly on `section` from `body_start` without slicing/copying the
+    # entire remaining reply, accepting only line-aligned closing fences.
+    search_pos = body_start
+    while True:
+        closing = closing_pat.search(section, search_pos)
+        if closing is None:
+            return None
+        if closing.start() == body_start or section[closing.start() - 1] == "\n":
+            return section[body_start : closing.start()].strip()
+        search_pos = closing.start() + 1
 
 
 def _line_start(text: str, index: int) -> int:
@@ -55,8 +72,82 @@ def _line_end(text: str, index: int) -> int:
     return len(text) if newline == -1 else newline + 1
 
 
+def _trim_line_aligned_suffix(text: str, suffix: str) -> Optional[str]:
+    """Trim ``suffix`` from ``text`` only when it begins on a line boundary."""
+    if not text.endswith(suffix):
+        return None
+    if not suffix:
+        return text
+    cut = len(text) - len(suffix)
+    if not suffix.startswith(("\n", "\r\n")) and _line_start(text, cut) != cut:
+        return None
+    return text[:cut]
+
+
+def _iter_marker_matches(text: str, literal: str, pattern: re.Pattern[str]):
+    """Yield every match of ``pattern`` by jumping to ``literal`` via C str.find.
+
+    ``EVOLVE_START`` and ``EVOLVE_END`` begin with an optional comment opener,
+    which prevents ``re.finditer`` from using C substring search and forces
+    character-by-character NFA matching across the whole file. Jumping directly
+    to each ``literal`` occurrence yields the exact same match sequence while
+    skipping all non-marker lines in C.
+    """
+    pos = text.find(literal)
+    if pos == -1:
+        return
+    n = len(text)
+    search = pattern.search
+    lit_len = len(literal)
+    min_pos = 0
+    while pos != -1:
+        line_start = text.rfind("\n", 0, pos) + 1
+        start_at = line_start if line_start >= min_pos else min_pos
+        nl = text.find("\n", pos)
+        cr = text.find("\r", pos)
+        if nl == -1:
+            line_end = n if cr == -1 else cr
+        elif cr == -1:
+            line_end = nl
+        else:
+            line_end = nl if nl < cr else cr
+        m = search(text, start_at, line_end)
+        if m is not None:
+            yield m
+            min_pos = m.end()
+            pos = text.find(literal, min_pos)
+        else:
+            pos = text.find(literal, pos + lit_len)
+
+
+def _mutable_regions_with_matches(
+    text: str,
+) -> list[tuple[int, int, re.Match[str], re.Match[str]]]:
+    """Return ``(span_start, span_end, start_match, end_match)`` tuples."""
+    markers: list[tuple[int, bool, re.Match[str]]] = []
+    for m in _iter_marker_matches(text, "EVOLVE-BLOCK-START", EVOLVE_START):
+        markers.append((m.end(), True, m))
+    for m in _iter_marker_matches(text, "EVOLVE-BLOCK-END", EVOLVE_END):
+        markers.append((m.start(), False, m))
+    if not markers:
+        return []
+    markers.sort(key=lambda item: item[0])
+
+    spans: list[tuple[int, int, re.Match[str], re.Match[str]]] = []
+    stack: list[tuple[int, re.Match[str]]] = []
+    for _, is_start, m in markers:
+        if is_start:
+            stack.append((m.end(), m))
+        elif stack:
+            span_start, start_m = stack.pop()
+            spans.append((span_start, m.start(), start_m, m))
+    return spans
+
+
 def _without_markers(text: str) -> str:
     """Take the EVOLVE markers out of text, and the lines holding only them."""
+    if not text or "EVOLVE-BLOCK-" not in text:
+        return text
     kept = []
     for line in text.splitlines(keepends=True):
         rest = EVOLVE_END.sub("", EVOLVE_START.sub("", line))
@@ -69,9 +160,9 @@ def _without_markers(text: str) -> str:
 
 def _region_with_code_outside_markers(
     original: str,
-    region: tuple[int, int],
+    region: tuple[int, int, int, int],
     patch_code: str,
-    patch_region: tuple[int, int],
+    patch_region: tuple[int, int, int, int],
 ) -> Optional[str]:
     """Region content for a rewrite whose EVOLVE markers moved inward.
 
@@ -81,21 +172,21 @@ def _region_with_code_outside_markers(
     ahead of the original's fixed footer, is then code the model wrote for
     the editable region. Returns None when there is no such text.
     """
-    start, end = region
-    patch_start, patch_end = patch_region
-    header = original[: _line_start(original, start)]
+    start, end, _, _ = region
+    patch_start, patch_end, _, _ = patch_region
+    header_end = _line_start(original, start)
+    header = original[:header_end] if header_end else ""
     footer = original[_line_end(original, end) :]
-    before = patch_code[: _line_start(patch_code, patch_start)]
+    patch_start_line = _line_start(patch_code, patch_start)
+    before = patch_code[:patch_start_line] if patch_start_line else ""
     after = patch_code[_line_end(patch_code, patch_end) :]
 
     moved_before = before[len(header) :] if before.startswith(header) else ""
     moved_after = ""
     for fixed in (footer, footer.rstrip("\r\n")):
-        cut = len(after) - len(fixed)
-        # The footer has to start a line of the rewrite: a footer of `main()`
-        # is not the end of `    main()` or of `x = domain()`.
-        if after.endswith(fixed) and (not fixed or _line_start(after, cut) == cut):
-            moved_after = after[:cut]
+        candidate = _trim_line_aligned_suffix(after, fixed)
+        if candidate is not None:
+            moved_after = candidate
             break
     # A rewrite that repeats a marker (the original START on line 1 and
     # another below the imports) has the spare one in the moved text.
@@ -164,7 +255,7 @@ def apply_full_patch(
     )
     if section_start is not None:
         extracted_code = _code_section_block(
-            patch_str[section_start.end() :], language_fences
+            patch_str, language_fences, section_start.end()
         )
     else:
         extracted_code = "none"
@@ -201,50 +292,62 @@ def apply_full_patch(
         patch_path.write_text(patch_code, "utf-8")
 
     try:
-        # Get mutable ranges from original content
-        mutable_ranges = _mutable_ranges(original)
+        # Scan original once (preserving exact match objects so markerless and
+        # single-marker paths never re-scan `original`).
+        mutable_regions = _mutable_regions_with_matches(original)
 
-        if not mutable_ranges:
+        if not mutable_regions:
             # No EVOLVE-BLOCK regions found, treat as error for full patch
             msg = "No EVOLVE-BLOCK regions found in original content"
             error_message = msg
             return original, 0, None, error_message, None, None
 
-        # Build updated content by preserving immutable parts
-        # and replacing mutable parts
-        updated_content = ""
-        last_end = 0
-
-        # Detect EVOLVE markers presence in the patch content
-        patch_has_start = EVOLVE_START.search(patch_code) is not None
-        patch_has_end = EVOLVE_END.search(patch_code) is not None
+        # Use C-accelerated substring checks before running regexes on patch_code.
+        patch_has_start = (
+            "EVOLVE-BLOCK-START" in patch_code
+            and EVOLVE_START.search(patch_code) is not None
+        )
+        patch_has_end = (
+            "EVOLVE-BLOCK-END" in patch_code
+            and EVOLVE_END.search(patch_code) is not None
+        )
         patch_has_both = patch_has_start and patch_has_end
         patch_has_none = not patch_has_start and not patch_has_end
 
         if patch_has_both:
+            patch_mutable_regions = _mutable_regions_with_matches(patch_code)
+            if not patch_mutable_regions:
+                error_message = (
+                    "EVOLVE-BLOCK markers in patch are not properly ordered "
+                    "(no mutable region found)"
+                )
+                return original, 0, None, error_message, None, None
+
             if has_block_comments(language):
                 marker_err = validate_evolve_markers(patch_code, language)
                 if marker_err is not None:
                     return original, 0, None, marker_err, None, None
 
-            # Patch contains both EVOLVE-BLOCK markers, extract from them
-            patch_mutable_ranges = _mutable_ranges(patch_code)
-            # Patch contains EVOLVE-BLOCK markers, extract from them
-            for i, (start, end) in enumerate(mutable_ranges):
+            # Patch contains both EVOLVE-BLOCK markers, assemble in O(N) via list join.
+            parts: list[str] = []
+            last_end = 0
+            for i, region in enumerate(mutable_regions):
+                start, end, _, _ = region
                 # Add immutable part before this mutable range
-                updated_content += original[last_end:start]
+                parts.append(original[last_end:start])
 
                 # Get corresponding mutable content from patch
-                if i < len(patch_mutable_ranges):
-                    patch_start, patch_end = patch_mutable_ranges[i]
+                if i < len(patch_mutable_regions):
+                    patch_region = patch_mutable_regions[i]
+                    patch_start, patch_end, _, _ = patch_region
                     replacement_content = patch_code[patch_start:patch_end]
-                    if len(mutable_ranges) == len(patch_mutable_ranges) == 1:
+                    if len(mutable_regions) == len(patch_mutable_regions) == 1:
                         replacement_content = (
                             _region_with_code_outside_markers(
                                 original,
-                                (start, end),
+                                region,
                                 patch_code,
-                                (patch_start, patch_end),
+                                patch_region,
                             )
                             or replacement_content
                         )
@@ -252,17 +355,23 @@ def apply_full_patch(
                     # Not enough mutable regions in patch, keep original
                     replacement_content = original[start:end]
 
-                updated_content += replacement_content
+                parts.append(replacement_content)
                 last_end = end
+
+            # Add remaining immutable content after last mutable range
+            parts.append(original[last_end:])
+            updated_content = "".join(parts)
         elif patch_has_none:
             # Patch doesn't contain EVOLVE-BLOCK markers
             # Assume entire patch content should replace all mutable regions
-            if len(mutable_ranges) == 1:
+            if len(mutable_regions) == 1:
                 # Single mutable region. If the patch appears to be a full-file
                 # rewrite that omitted EVOLVE markers, safely extract only the
                 # content intended for the evolve block by matching immutable
                 # prefix/suffix from the original file.
-                start, end = mutable_ranges[0]
+                start, end, start_match, end_match = mutable_regions[0]
+                start_m_start = start_match.start()
+                end_m_end = end_match.end()
 
                 # Immutable portions that remain outside the evolve block
                 immutable_prefix = original[:start]
@@ -270,49 +379,34 @@ def apply_full_patch(
 
                 # Also compute the portions strictly outside the marker lines
                 # to detect full-file patches that omitted EVOLVE markers.
-                # Find the start and end marker line boundaries.
-                start_match = None
-                end_match = None
-                for m in EVOLVE_START.finditer(original):
-                    if m.end() == start:
-                        start_match = m
-                        break
-                for m in EVOLVE_END.finditer(original):
-                    if m.start() == end:
-                        end_match = m
-                        break
-
-                prefix_outside = (
-                    original[: start_match.start()] if start_match else immutable_prefix
-                )
-                suffix_outside = (
-                    original[end_match.end() :] if end_match else immutable_suffix
-                )
+                prefix_outside = original[:start_m_start]
+                suffix_outside = original[end_m_end:]
 
                 # Heuristic: if patch includes the same immutable prefix/suffix
                 # outside the markers, treat the middle part as the evolve-block
                 # replacement. Be tolerant to a missing trailing newline in the
-                # footer by checking both versions.
-                suffix_opts = (suffix_outside, suffix_outside.rstrip("\r\n"))
-                if patch_code.startswith(prefix_outside) and any(
-                    patch_code.endswith(sfx) for sfx in suffix_opts
-                ):
-                    mid_start = len(prefix_outside)
-                    # choose the matching suffix option to compute end
-                    sfx = next(sfx for sfx in suffix_opts if patch_code.endswith(sfx))
-                    mid_end = len(patch_code) - len(sfx)
-                    replacement_content = patch_code[mid_start:mid_end]
+                # footer while requiring a line boundary at the footer start.
+                trimmed_mid: Optional[str] = None
+                if patch_code.startswith(prefix_outside):
+                    for sfx in (suffix_outside, suffix_outside.rstrip("\r\n")):
+                        trimmed = _trim_line_aligned_suffix(patch_code, sfx)
+                        if trimmed is not None:
+                            trimmed_mid = trimmed[len(prefix_outside) :]
+                            break
+
+                if trimmed_mid is not None:
+                    replacement_content = trimmed_mid
                     # Ensure marker boundaries stay on their own lines.
                     # Add a leading newline only if there is a START marker.
                     if (
-                        start_match is not None
+                        immutable_prefix
                         and replacement_content
                         and not replacement_content.startswith("\n")
                     ):
                         replacement_content = "\n" + replacement_content
                     # Add a trailing newline only if there is an END marker.
                     if (
-                        end_match is not None
+                        immutable_suffix
                         and replacement_content
                         and not replacement_content.endswith("\n")
                     ):
@@ -326,12 +420,12 @@ def apply_full_patch(
                     # Ensure proper newline handling around the patch content.
                     payload = patch_code
                     if (
-                        start_match is not None
+                        immutable_prefix
                         and payload
                         and not payload.startswith("\n")
                     ):
                         payload = "\n" + payload
-                    if end_match is not None and payload and not payload.endswith("\n"):
+                    if immutable_suffix and payload and not payload.endswith("\n"):
                         payload = payload + "\n"
                     updated_content = immutable_prefix + payload + immutable_suffix
             else:
@@ -344,49 +438,39 @@ def apply_full_patch(
         else:
             # Patch contains exactly one marker (START xor END).
             # Only safe to apply when original has a single evolve region.
-            if len(mutable_ranges) != 1:
+            if len(mutable_regions) != 1:
                 error_message = (
                     "Patch contains only one EVOLVE-BLOCK marker, but the original "
-                    f"has {len(mutable_ranges)} editable regions; cannot determine target"
+                    f"has {len(mutable_regions)} editable regions; cannot determine target"
                 )
                 return original, 0, None, error_message, None, None
 
             # Single target region in original
-            start, end = mutable_ranges[0]
+            start, end, start_match, end_match = mutable_regions[0]
+            start_m_start = start_match.start()
+            end_m_end = end_match.end()
             immutable_prefix = original[:start]
             immutable_suffix = original[end:]
 
-            # Find exact marker locations in original for newline policy
-            start_match = None
-            end_match = None
-            for m in EVOLVE_START.finditer(original):
-                if m.end() == start:
-                    start_match = m
-                    break
-            for m in EVOLVE_END.finditer(original):
-                if m.start() == end:
-                    end_match = m
-                    break
-
             # Compute outside-of-markers prefix/suffix from original
-            prefix_outside = (
-                original[: start_match.start()] if start_match else immutable_prefix
-            )
-            suffix_outside = (
-                original[end_match.end() :] if end_match else immutable_suffix
-            )
+            prefix_outside = original[:start_m_start]
+            suffix_outside = original[end_m_end:]
 
             # Extract payload based on which single marker is present in patch
             if patch_has_start and not patch_has_end:
                 m = EVOLVE_START.search(patch_code)
                 payload = patch_code[m.end() :] if m else patch_code
-                # Trim footer if the patch included it
+                # Trim footer if the patch included it on a line boundary
                 for sfx in (suffix_outside, suffix_outside.rstrip("\r\n")):
-                    if sfx and payload.endswith(sfx):
-                        payload = payload[: -len(sfx)]
+                    trimmed = _trim_line_aligned_suffix(payload, sfx)
+                    if trimmed is not None:
+                        payload = trimmed
                         break
             elif patch_has_end and not patch_has_start:
-                m = EVOLVE_END.search(patch_code)
+                m = next(
+                    _iter_marker_matches(patch_code, "EVOLVE-BLOCK-END", EVOLVE_END),
+                    None,
+                )
                 payload = patch_code[: m.start()] if m else patch_code
                 # Trim header if the patch included it
                 for pfx in (prefix_outside, prefix_outside.rstrip("\r\n")):
@@ -397,16 +481,12 @@ def apply_full_patch(
                 payload = patch_code
 
             # Normalize newlines so markers remain on their own lines
-            if start_match is not None and payload and not payload.startswith("\n"):
+            if immutable_prefix and payload and not payload.startswith("\n"):
                 payload = "\n" + payload
-            if end_match is not None and payload and not payload.endswith("\n"):
+            if immutable_suffix and payload and not payload.endswith("\n"):
                 payload = payload + "\n"
 
             updated_content = immutable_prefix + payload + immutable_suffix
-
-        # Add remaining immutable content after last mutable range
-        if patch_has_both and mutable_ranges:
-            updated_content += original[mutable_ranges[-1][1] :]
 
         num_applied = 1
 
