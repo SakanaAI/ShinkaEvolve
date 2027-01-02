@@ -1,11 +1,95 @@
 from typing import Optional, Tuple, List
+import heapq
 import logging
 from pathlib import Path
+import re
 from shinka.database import Program
 from shinka.llm import LLMClient
 from shinka.prompts import NOVELTY_SYSTEM_MSG, NOVELTY_USER_MSG
 
 logger = logging.getLogger(__name__)
+
+_LEADING_MARKDOWN_RE = re.compile(r"^(?:[\s#>*\-+`_~]+|\d+[.)]\s+)+")
+_VERDICT_TOKEN_RE = re.compile(
+    r"^(?:[*_`~\s]*)(NOT[_\-\s]?NOVEL|NOVEL)(?:[*_`~]*)(?:\s*[:\-–—.(\[]|\s*$)",
+    re.IGNORECASE,
+)
+_LABELED_VERDICT_RE = re.compile(
+    r"(?:^|\n)\s*(?:[#>*\-+\s]*|\d+[.)]\s+)?(?:[*_`~]*)"
+    r"(?:verdict|decision|classification|result|status|assessment|judgment|answer|novelty)"
+    r"(?:[*_`~]*)\s*[:\-–—]\s*(?:[*_`~\"'\[\(\s]*)(NOT[_\-\s]?NOVEL|NOVEL)\b",
+    re.IGNORECASE,
+)
+_STANDALONE_VERDICT_LINE_RE = re.compile(
+    r"^\s*(?:(?:[#>*\-+]+|\d+[.)])\s*)?(?:[*_`~\s]*)"
+    r"(NOT[_\-\s]?NOVEL|NOVEL)(?:[*_`~]*)(?:\s*[:\-–—.(\[]|\s*$)",
+    re.IGNORECASE,
+)
+_NEGATIVE_EXPLANATION_RE = re.compile(
+    r"^(?:no\b|false\b|not\b|reject(?:ed)?\b|duplicate\b|identical\b|same\b)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_verdict_token(raw: str) -> str:
+    return re.sub(r"[\s_\-]+", "_", raw.upper())
+
+
+def _has_negative_explanation(remainder: str) -> bool:
+    cleaned = remainder.lstrip(" :-–—.([*`_~\"'").strip()
+    return bool(cleaned and _NEGATIVE_EXPLANATION_RE.match(cleaned))
+
+
+def parse_novelty_response(content: str) -> bool:
+    """Parse an LLM novelty verdict response into a boolean.
+
+    Supports plain responses (``NOVEL: ...`` / ``NOT_NOVEL: ...``), Markdown
+    formatting (bullets, headings, bold/italic/code wrappers), and labeled
+    verdict lines (``Verdict: NOT_NOVEL``), while avoiding false positives on
+    words that only share the ``NOVEL`` prefix (such as ``NOVELTY: low``) or
+    explicit negations (such as ``NOVEL: No, duplicate``).
+    """
+    if not content:
+        return False
+
+    labeled_matches = list(_LABELED_VERDICT_RE.finditer(content))
+    if labeled_matches:
+        last_match = labeled_matches[-1]
+        if _normalize_verdict_token(last_match.group(1)) != "NOVEL":
+            return False
+        return not _has_negative_explanation(content[last_match.end() :])
+
+    non_empty_lines = [line.strip() for line in content.splitlines() if line.strip()]
+    if not non_empty_lines:
+        return False
+
+    first_line = non_empty_lines[0]
+    cleaned_first = _LEADING_MARKDOWN_RE.sub("", first_line)
+    first_match = _VERDICT_TOKEN_RE.match(cleaned_first)
+    if first_match:
+        if _normalize_verdict_token(first_match.group(1)) != "NOVEL":
+            return False
+        return not _has_negative_explanation(cleaned_first[first_match.end() :])
+
+    for line in non_empty_lines[1:]:
+        line_match = _STANDALONE_VERDICT_LINE_RE.match(line)
+        if line_match:
+            if _normalize_verdict_token(line_match.group(1)) != "NOVEL":
+                return False
+            return not _has_negative_explanation(line[line_match.end() :])
+
+    return False
+
+
+def _log_top_similarities(similarity_scores: List[float], top_k: int = 5) -> float:
+    """Return max similarity and log top-k formatted scores when INFO is enabled."""
+    if logger.isEnabledFor(logging.INFO):
+        top_scores = heapq.nlargest(top_k, similarity_scores)
+        max_similarity = top_scores[0]
+        formatted_top = [f"{s:.2f}" for s in top_scores]
+        logger.info(f"Top-5 similarity scores: {formatted_top}")
+        return max_similarity
+    return max(similarity_scores)
 
 
 class NoveltyJudge:
@@ -98,11 +182,7 @@ class NoveltyJudge:
                 novelty_metadata["similarity_scores"] = []
                 return True, novelty_metadata
 
-            max_similarity = max(similarity_scores)
-            sorted_similarity_scores = sorted(similarity_scores, reverse=True)
-            formatted_similarities = [f"{s:.2f}" for s in sorted_similarity_scores]
-
-            logger.info(f"Top-5 similarity scores: {formatted_similarities[:5]}")
+            max_similarity = _log_top_similarities(similarity_scores)
 
             novelty_metadata["max_similarity"] = max_similarity
             novelty_metadata["similarity_scores"] = similarity_scores
@@ -214,9 +294,7 @@ class NoveltyJudge:
             api_cost = response.cost or 0.0
 
             # Parse the response
-            is_novel = content.upper().startswith(
-                "NOVEL"
-            ) or content.upper().startswith("**NOVEL**")
+            is_novel = parse_novelty_response(content)
             explanation = content
             return is_novel, explanation, api_cost
 
