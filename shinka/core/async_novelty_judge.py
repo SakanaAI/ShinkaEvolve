@@ -6,9 +6,10 @@ Provides non-blocking novelty checking with concurrent LLM calls.
 import asyncio
 import logging
 from typing import List, Optional, Dict, Any, Tuple
-from .novelty_judge import NoveltyJudge
+from .novelty_judge import NoveltyJudge, _log_top_similarities, parse_novelty_response
 from ..llm import AsyncLLMClient
 from ..database import Program
+from ..prompts import NOVELTY_SYSTEM_MSG, NOVELTY_USER_MSG
 
 logger = logging.getLogger(__name__)
 
@@ -90,8 +91,8 @@ class AsyncNoveltyJudge:
             if parent_program.island_idx is None:
                 return True, novelty_metadata
 
-            loop = asyncio.get_event_loop()
-            similarity_scores = await loop.run_in_executor(
+            running_loop = asyncio.get_running_loop()
+            similarity_scores = await running_loop.run_in_executor(
                 None,
                 db.compute_similarity_thread_safe,
                 code_embedding,
@@ -105,11 +106,7 @@ class AsyncNoveltyJudge:
                 novelty_metadata["similarity_scores"] = []
                 return True, novelty_metadata
 
-            max_similarity = max(similarity_scores)
-            sorted_similarity_scores = sorted(similarity_scores, reverse=True)
-            formatted_similarities = [f"{s:.2f}" for s in sorted_similarity_scores]
-
-            logger.info(f"Top-5 similarity scores: {formatted_similarities[:5]}")
+            max_similarity = _log_top_similarities(similarity_scores)
 
             novelty_metadata["max_similarity"] = max_similarity
             novelty_metadata["similarity_scores"] = similarity_scores
@@ -128,8 +125,7 @@ class AsyncNoveltyJudge:
 
             if self.async_llm_client is not None:
                 # Get the most similar program for LLM comparison (thread-safe)
-                loop = asyncio.get_event_loop()
-                most_similar_program = await loop.run_in_executor(
+                most_similar_program = await running_loop.run_in_executor(
                     None,
                     db.get_most_similar_program_thread_safe,
                     code_embedding,
@@ -139,8 +135,7 @@ class AsyncNoveltyJudge:
                 if most_similar_program:
                     try:
                         # Read the current proposed code
-                        loop = asyncio.get_event_loop()
-                        proposed_code = await loop.run_in_executor(
+                        proposed_code = await running_loop.run_in_executor(
                             None, self._read_code_file, exec_fname
                         )
 
@@ -201,9 +196,6 @@ class AsyncNoveltyJudge:
             logger.warning("Novelty LLM not configured, skipping novelty check")
             return True, "No novelty LLM configured", 0.0
 
-        # Import novelty prompts (same as sync version)
-        from ..prompts import NOVELTY_SYSTEM_MSG, NOVELTY_USER_MSG
-
         user_msg = NOVELTY_USER_MSG.format(
             language=self.sync_judge.language,
             existing_code=most_similar_program.code,
@@ -228,9 +220,7 @@ class AsyncNoveltyJudge:
             api_cost = response.cost or 0.0
 
             # Parse the response (same as sync version)
-            is_novel = content.upper().startswith(
-                "NOVEL"
-            ) or content.upper().startswith("**NOVEL**")
+            is_novel = parse_novelty_response(content)
             explanation = content
             return is_novel, explanation, api_cost
 
@@ -246,26 +236,30 @@ class AsyncNoveltyJudge:
         Returns:
             Tuple of (is_novel, cost, explanation)
         """
+        if not self.async_llm_client:
+            return True, 0.0, "No novelty LLM configured"
+
         try:
-            # Construct novelty prompt
-            novelty_prompt = self._construct_novelty_prompt(
-                code_content, similar_program, parent_program
+            user_msg = NOVELTY_USER_MSG.format(
+                language=self.sync_judge.language,
+                existing_code=similar_program.code,
+                proposed_code=code_content,
             )
 
-            # Query LLM asynchronously
             response = await self.async_llm_client.query(
-                msg=novelty_prompt,
-                system_msg="You are a code novelty assessor. Determine if the new code is sufficiently different from the existing code.",
+                msg=user_msg,
+                system_msg=NOVELTY_SYSTEM_MSG,
             )
 
-            if not response or not response.content:
-                return True, 0.0, "No response from LLM"
+            if not response or response.content is None:
+                cost = (response.cost or 0.0) if response else 0.0
+                return True, cost, "LLM response was empty"
 
-            # Parse response for novelty decision
-            is_novel = self._parse_novelty_response(response.content)
-            cost = response.cost if hasattr(response, "cost") else 0.0
+            content = response.content.strip()
+            is_novel = parse_novelty_response(content)
+            cost = response.cost or 0.0
 
-            return is_novel, cost, response.content[:200]  # Truncate explanation
+            return is_novel, cost, content[:200]
 
         except Exception as e:
             logger.warning(f"Single novelty check failed: {e}")
