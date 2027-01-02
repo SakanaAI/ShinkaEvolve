@@ -1,4 +1,5 @@
 from typing import Optional
+import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
@@ -30,25 +31,26 @@ def plot_lineage_tree(
         print("DataFrame is empty or None. Cannot draw tree.")
         return
 
-    # Handle island copies: map them to their original program
+    # Handle island copies: map them to their original program in O(N)
     island_copy_mapping = {}
     if "_is_island_copy" in df.columns:
-        # Find island copies and their originals
         is_copy_mask = df["_is_island_copy"].fillna(False).astype(bool)
-        island_copies = df[is_copy_mask]
-
-        # Create mapping from island copy id to original id
-        for idx, row in island_copies.iterrows():
-            copy_id = str(row["id"])
-            # Find the original by matching generation and looking for non-copy
-            if "generation" in df.columns:
-                same_gen = df[df["generation"] == row["generation"]]
-                same_gen_non_copy = same_gen[
-                    ~same_gen["_is_island_copy"].fillna(False).astype(bool)
-                ]
-                if not same_gen_non_copy.empty:
-                    original_id = str(same_gen_non_copy.iloc[0]["id"])
-                    island_copy_mapping[copy_id] = original_id
+        if "generation" in df.columns:
+            # Record the first non-copy original id for each generation once.
+            gen_to_original: dict = {}
+            non_copy_df = df[~is_copy_mask]
+            for gen_val, orig_id in zip(
+                non_copy_df["generation"].tolist(), non_copy_df["id"].tolist()
+            ):
+                if gen_val not in gen_to_original:
+                    gen_to_original[gen_val] = str(orig_id)
+            copies_df = df[is_copy_mask]
+            for gen_val, copy_id in zip(
+                copies_df["generation"].tolist(), copies_df["id"].tolist()
+            ):
+                original_id = gen_to_original.get(gen_val)
+                if original_id is not None:
+                    island_copy_mapping[str(copy_id)] = original_id
 
         # Filter out island copies from the dataframe
         df = df[~is_copy_mask].copy()
@@ -59,33 +61,32 @@ def plot_lineage_tree(
     # Create directed graph
     G = nx.DiGraph()
 
-    # Add nodes with attributes for labels
-    for idx, row in df.iterrows():
-        node_id = str(row["id"])
-        node_attrs = {}
+    # Add nodes and edges in a single pass without df.iterrows() overhead
+    cols = [col for col in df.columns if col != "code"]
+    col_lists = [df[col].tolist() for col in cols]
+    has_parent_id = "parent_id" in df.columns
+    parent_ids = df["parent_id"].tolist() if has_parent_id else None
+    node_ids = [str(val) for val in df["id"].tolist()]
 
-        # Add available metrics as node attributes
-        for col in df.columns:
-            if col in row:
-                # Skip the code column as it's usually too long
-                if col != "code":
-                    node_attrs[col] = row[col]
+    nodes_with_data = []
+    edges_to_add = []
+    for idx, node_id in enumerate(node_ids):
+        nodes_with_data.append(
+            (node_id, {col: col_vals[idx] for col, col_vals in zip(cols, col_lists)})
+        )
 
-        G.add_node(node_id, **node_attrs)
+    if parent_ids is not None:
+        node_set = set(node_ids)
+        for child_id, raw_parent in zip(node_ids, parent_ids):
+            if pd.notna(raw_parent):
+                parent_id = str(raw_parent)
+                if parent_id in island_copy_mapping:
+                    parent_id = island_copy_mapping[parent_id]
+                if parent_id in node_set and parent_id != child_id:
+                    edges_to_add.append((parent_id, child_id))
 
-    # Add edges with parent remapping for island copies
-    for idx, row in df.iterrows():
-        child_id = str(row["id"])
-        if "parent_id" in row and pd.notna(row["parent_id"]):
-            parent_id = str(row["parent_id"])
-
-            # Remap parent if it was an island copy
-            if parent_id in island_copy_mapping:
-                parent_id = island_copy_mapping[parent_id]
-
-            # Check if parent exists and is not self-referential
-            if parent_id in G.nodes() and parent_id != child_id:
-                G.add_edge(parent_id, child_id)
+    G.add_nodes_from(nodes_with_data)
+    G.add_edges_from(edges_to_add)
 
     # Create figure with a specific axes for the graph and colorbar
     # Ensure both fig and ax are created together
@@ -134,18 +135,16 @@ def plot_lineage_tree(
             # Create a clean hierarchical layout manually
             pos = {}
 
-            # Find node depths based on distance from root
+            # Find node depths with a single BFS from root instead of per-node shortest_path
+            reachable_depths = nx.single_source_shortest_path_length(G, root)
             depths = {}
             for node in G.nodes():
-                try:
-                    path_len = len(nx.shortest_path(G, root, node)) - 1
-                    depths[node] = path_len
-                except nx.NetworkXNoPath:
-                    # If no path, use generation if available
-                    if "generation" in G.nodes[node]:
-                        depths[node] = G.nodes[node]["generation"]
-                    else:
-                        depths[node] = 0
+                if node in reachable_depths:
+                    depths[node] = reachable_depths[node]
+                elif "generation" in G.nodes[node]:
+                    depths[node] = G.nodes[node]["generation"]
+                else:
+                    depths[node] = 0
 
             # Group nodes by depth/generation
             levels = {}
@@ -225,16 +224,15 @@ def plot_lineage_tree(
                             if node in node_parent_info:
                                 preferred_x = node_parent_info[node]
                                 # Check if we can move closer to parent without
-                                # overlapping other nodes - use stricter minimum distance
+                                # overlapping already-placed nodes at this level.
                                 min_distance = spacing * 0.8
                                 can_move = True
 
-                                for other_node in sorted_nodes:
-                                    if other_node != node and other_node in pos:
-                                        other_x = pos[other_node][0]
-                                        if abs(preferred_x - other_x) < min_distance:
-                                            can_move = False
-                                            break
+                                for other_node in sorted_nodes[:i]:
+                                    other_x = pos[other_node][0]
+                                    if abs(preferred_x - other_x) < min_distance:
+                                        can_move = False
+                                        break
 
                                 if can_move:
                                     # Move towards parent but very conservatively
@@ -249,38 +247,22 @@ def plot_lineage_tree(
                 continue
 
             nodes_at_level = levels[depth]
-            if len(nodes_at_level) <= 1:
+            num_at_level = len(nodes_at_level)
+            if num_at_level <= 1:
                 continue
 
-            # Calculate crossing score for current arrangement
-            def count_crossings(node_positions):
-                crossings = 0
-                for i, node1 in enumerate(nodes_at_level):
-                    for j, node2 in enumerate(nodes_at_level):
-                        if i >= j:
-                            continue
+            # Precompute positioned parent x-coordinates and current x once per
+            # node at this level.
+            parent_xs = {}
+            node_xs = {}
+            for node in nodes_at_level:
+                node_xs[node] = pos[node][0]
+                pxs = [pos[p][0] for p in G.predecessors(node) if p in pos]
+                if pxs:
+                    parent_xs[node] = pxs
 
-                        # Get parents of both nodes
-                        parents1 = list(G.predecessors(node1))
-                        parents2 = list(G.predecessors(node2))
-
-                        for p1 in parents1:
-                            for p2 in parents2:
-                                if p1 in pos and p2 in pos:
-                                    # Check if edges cross
-                                    p1_x, p1_y = pos[p1]
-                                    p2_x, p2_y = pos[p2]
-                                    n1_x = node_positions[node1][0]
-                                    n2_x = node_positions[node2][0]
-
-                                    # Simple crossing check
-                                    if (p1_x < p2_x and n1_x > n2_x) or (
-                                        p1_x > p2_x and n1_x < n2_x
-                                    ):
-                                        crossings += 1
-                return crossings
-
-            # Try to improve by swapping adjacent nodes
+            # Try to improve by swapping adjacent nodes using exact pairwise
+            # crossing deltas instead of copying `pos` and recounting all pairs.
             improved = True
             max_iterations = 10
             iteration = 0
@@ -289,27 +271,87 @@ def plot_lineage_tree(
                 improved = False
                 iteration += 1
 
-                for i in range(len(nodes_at_level) - 1):
+                for i in range(num_at_level - 1):
                     node1 = nodes_at_level[i]
                     node2 = nodes_at_level[i + 1]
+                    p1_list = parent_xs.get(node1)
+                    p2_list = parent_xs.get(node2)
+                    if not p1_list and not p2_list:
+                        continue
 
-                    # Create temporary positions with swapped nodes
-                    temp_positions = dict(pos)
-                    temp_positions[node1] = pos[node2]
-                    temp_positions[node2] = pos[node1]
+                    x1 = node_xs[node1]
+                    x2 = node_xs[node2]
+                    if x1 == x2:
+                        continue
+                    lo_x, hi_x = (x1, x2) if x1 < x2 else (x2, x1)
 
-                    # Check if this reduces crossings
-                    original_crossings = count_crossings(pos)
-                    new_crossings = count_crossings(temp_positions)
+                    # Compute the exact change in total level crossings when
+                    # swapping node1 (at x1) and node2 (at x2):
+                    # 1. Crossings between node1 and node2 themselves flip sign.
+                    # 2. Any other node outside (lo_x, hi_x) sees the same side
+                    #    before and after, so only nodes strictly inside (lo_x, hi_x)
+                    #    can change crossings.
+                    delta = 0
+                    x1_lt_x2 = x1 < x2
+                    if p1_list and p2_list:
+                        for p1 in p1_list:
+                            for p2 in p2_list:
+                                if p1 == p2:
+                                    continue
+                                if (p1 < p2) == x1_lt_x2:
+                                    delta += 1
+                                else:
+                                    delta -= 1
+                    for k, other in enumerate(nodes_at_level):
+                        if k == i or k == i + 1:
+                            continue
+                        other_x = node_xs[other]
+                        if not (lo_x < other_x < hi_x):
+                            continue
+                        po_list = parent_xs.get(other)
+                        if not po_list:
+                            continue
+                        if x1_lt_x2:
+                            if p1_list:
+                                for px in p1_list:
+                                    for ox in po_list:
+                                        if px < ox:
+                                            delta += 1
+                                        elif px > ox:
+                                            delta -= 1
+                            if p2_list:
+                                for px in p2_list:
+                                    for ox in po_list:
+                                        if px > ox:
+                                            delta += 1
+                                        elif px < ox:
+                                            delta -= 1
+                        else:
+                            if p1_list:
+                                for px in p1_list:
+                                    for ox in po_list:
+                                        if px > ox:
+                                            delta += 1
+                                        elif px < ox:
+                                            delta -= 1
+                            if p2_list:
+                                for px in p2_list:
+                                    for ox in po_list:
+                                        if px < ox:
+                                            delta += 1
+                                        elif px > ox:
+                                            delta -= 1
 
-                    if new_crossings < original_crossings:
-                        # Apply the swap
-                        pos[node1] = temp_positions[node1]
-                        pos[node2] = temp_positions[node2]
-                        # Also swap in the nodes list
+                    if delta < 0:
+                        pos1 = pos[node1]
+                        pos2 = pos[node2]
+                        pos[node1] = (pos2[0], pos1[1])
+                        pos[node2] = (pos1[0], pos2[1])
+                        node_xs[node1] = x2
+                        node_xs[node2] = x1
                         nodes_at_level[i], nodes_at_level[i + 1] = (
-                            nodes_at_level[i + 1],
-                            nodes_at_level[i],
+                            node2,
+                            node1,
                         )
                         improved = True
 
@@ -380,13 +422,16 @@ def plot_lineage_tree(
             pass
 
     # Draw regular edges first (thinner, black)
-    regular_edges = [(u, v) for u, v in G.edges() if (u, v) not in best_path_edges]
+    best_path_edge_set = set(best_path_edges)
+    path_to_best_set = set(path_to_best)
+    regular_edges = [
+        (u, v) for u, v in G.edges() if (u, v) not in best_path_edge_set
+    ]
     nx.draw_networkx_edges(
         G,
         pos,
         edgelist=regular_edges,
         arrows=False,
-        arrowsize=12,
         width=1.5,
         edge_color="black",
         alpha=0.6,
@@ -400,7 +445,6 @@ def plot_lineage_tree(
             pos,
             edgelist=best_path_edges,
             arrows=False,
-            arrowsize=20,
             width=3.5,
             edge_color="black",
             alpha=0.9,
@@ -414,16 +458,41 @@ def plot_lineage_tree(
             vmax = max(score_values)
         norm = mcolors.Normalize(vmin=vmin, vmax=vmax)
 
-        # Create colormap using proper method - viridis has good contrast with black text
+        # Compute node colors in one vectorized pass over numeric scores rather
+        # than calling colormap/norm/to_hex per node.
         color_map = plt.get_cmap("viridis")
+        all_nodes = list(G.nodes())
+        rgba_palette = mcolors.to_rgba_array(["lightgray", "purple", "red", "gold"])
+        gray_rgba = rgba_palette[0]
+        purple_rgba = rgba_palette[1]
+        red_rgba = rgba_palette[2]
+        gold_rgba = rgba_palette[3]
+        node_rgba = np.broadcast_to(gray_rgba, (len(all_nodes), 4)).copy()
+        numeric_indices: list[int] = []
+        numeric_scores: list[float] = []
+        for idx, node in enumerate(all_nodes):
+            node_attrs = G.nodes[node]
+            if node_attrs.get("correct", True) and score_field in node_attrs:
+                score = node_attrs[score_field]
+                if pd.isna(score):
+                    node_rgba[idx] = purple_rgba
+                elif isinstance(score, (int, float)):
+                    numeric_indices.append(idx)
+                    numeric_scores.append(float(score))
 
-        # Draw nodes with colors based on combined_score
-        for node in G.nodes():
+        if numeric_indices:
+            node_rgba[numeric_indices] = color_map(
+                norm(np.asarray(numeric_scores, dtype=float))
+            )
+
+        # Group nodes by (shape, edge_color, linewidth) so draw_networkx_nodes
+        # creates one batched PathCollection per marker style instead of one
+        # call per node.
+        style_groups: dict[tuple[str, Optional[str], float], list[tuple[int, str, int]]] = {}
+        for idx, node in enumerate(all_nodes):
             node_attrs = G.nodes[node]
             current_node_size = regular_node_size
-            # Default for nodes without valid score
-            current_node_color = "lightgray"
-            current_edge_color = "black"
+            current_edge_color: Optional[str] = "black"
             current_linewidth = 1.5
             current_node_shape = "o"  # Default shape, circle for "diff"
 
@@ -431,8 +500,8 @@ def plot_lineage_tree(
             is_correct = node_attrs.get("correct", True)  # Default to True
             if not is_correct:
                 current_node_shape = "x"  # X shape for incorrect nodes
-                current_node_color = "red"
-                current_edge_color = "darkred"
+                node_rgba[idx] = red_rgba
+                current_edge_color = None  # Matplotlib ignores edgecolors on unfilled 'x'
                 current_linewidth = 4.0  # Thicker line for X
                 current_node_size = int(current_node_size * 1.5)  # Larger size
             else:
@@ -442,53 +511,51 @@ def plot_lineage_tree(
                     current_node_shape = "s"  # Square
                 elif patch_type == "init":
                     current_node_shape = "^"  # Triangle up
-                # elif patch_type == "paper":
-                #     current_node_shape = "d"  # Diamond
                 elif patch_type == "cross":
                     current_node_shape = "P"  # Plus (filled)
-
-                if score_field in node_attrs:
-                    score = node_attrs[score_field]
-                    if pd.isna(score):  # Check for NaN
-                        current_node_color = "purple"  # Highlight NaN scores
-                    elif isinstance(score, (int, float)):
-                        color = color_map(norm(score))
-                        current_node_color = mcolors.to_hex(color)
 
             # Check if this is the best node (overrides all except incorrect)
             if node == best_node and is_correct:  # Only if correct
                 current_node_size = best_node_size
-                current_node_color = "gold"
+                node_rgba[idx] = gold_rgba
                 current_edge_color = "black"
                 current_linewidth = 2.5
                 current_node_shape = "*"  # Star shape for best node
-            elif node in path_to_best and is_correct:  # Only if correct
+            elif node in path_to_best_set and is_correct:  # Only if correct
                 current_node_size = path_node_size
-                # Color for path nodes:
-                # - Score color if valid
-                # - Purple if NaN
-                # - Lightgray otherwise
-                node_score = node_attrs.get(score_field)
-                if node_score is not None and not pd.isna(node_score):
-                    # Valid numeric score?
-                    if isinstance(node_score, (int, float)):
-                        color = color_map(norm(node_score))
-                        current_node_color = mcolors.to_hex(color)
                 current_edge_color = "black"
                 current_linewidth = 2.0
-                # Keep shape determined by patch_type unless best node
 
-            nx.draw_networkx_nodes(
-                G,
-                pos,
-                nodelist=[node],
-                node_size=current_node_size,
-                node_color=current_node_color,
-                edgecolors=current_edge_color,
-                linewidths=current_linewidth,
-                ax=ax,
-                node_shape=current_node_shape,
+            style_key = (current_node_shape, current_edge_color, current_linewidth)
+            style_groups.setdefault(style_key, []).append(
+                (idx, node, current_node_size)
             )
+
+        # Draw regular nodes first, then path-to-best, then best node on top.
+        ordered_styles = sorted(
+            style_groups.items(),
+            key=lambda kv: (kv[0][0] == "*", kv[0][2] == 2.0),
+        )
+        for (shape, edge_color, linewidth), items in ordered_styles:
+            batch_indices = [item[0] for item in items]
+            batch_nodes = [item[1] for item in items]
+            batch_sizes = [item[2] for item in items]
+            batch_colors = (
+                np.asarray(node_rgba[batch_indices], dtype=float)
+                if len(batch_indices) > 1
+                else np.asarray(node_rgba[batch_indices[0]:batch_indices[0] + 1], dtype=float)
+            )
+            draw_kwargs: dict = {
+                "nodelist": batch_nodes,
+                "node_size": batch_sizes,
+                "node_color": batch_colors,
+                "linewidths": linewidth,
+                "ax": ax,
+                "node_shape": shape,
+            }
+            if edge_color is not None:
+                draw_kwargs["edgecolors"] = edge_color
+            nx.draw_networkx_nodes(G, pos, **draw_kwargs)
 
         # Add colorbar with proper axes reference
         sm = cm_module.ScalarMappable(cmap=color_map, norm=norm)
