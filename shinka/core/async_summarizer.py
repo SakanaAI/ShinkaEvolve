@@ -7,7 +7,11 @@ import asyncio
 import logging
 from typing import List, Optional, Tuple
 from pathlib import Path
-from .summarizer import MetaSummarizer
+from .summarizer import (
+    MetaSummarizer,
+    _program_patch_name,
+    _render_prompt_template,
+)
 from ..llm import AsyncLLMClient
 from ..llm.providers.errors import BilledCancellationError, NonRetryableLLMError
 from .billing import cancellation_with_cost, finish_cost_recording
@@ -135,14 +139,20 @@ class AsyncMetaSummarizer:
                 total_meta_cost += e.cost
             return None, total_meta_cost
 
-        # Keep skipped inputs and programs added while the batch was running.
-        num_processed = len(summarized_indices)
-        self.sync_summarizer.total_programs_processed += num_processed
-        self.sync_summarizer.evaluated_since_last_meta = [
+        # Remove only the exact programs that were summarized in Step 1 (by
+        # program id rather than stale snapshot indices), keeping skipped
+        # inputs and any programs added or reordered while LLM calls ran.
+        summarized_ids = {programs_to_analyze[idx].id for idx in summarized_indices}
+        remaining = [
             program
-            for index, program in enumerate(self.sync_summarizer.evaluated_since_last_meta)
-            if index not in summarized_indices
+            for program in self.sync_summarizer.evaluated_since_last_meta
+            if program.id not in summarized_ids
         ]
+        num_processed = len(self.sync_summarizer.evaluated_since_last_meta) - len(
+            remaining
+        )
+        self.sync_summarizer.total_programs_processed += num_processed
+        self.sync_summarizer.evaluated_since_last_meta = remaining
         logger.info(
             f"Processed and cleared {num_processed} programs from meta memory "
             f"(total processed: {self.sync_summarizer.total_programs_processed})"
@@ -175,10 +185,11 @@ class AsyncMetaSummarizer:
                 include_text_feedback=self.sync_summarizer.use_text_feedback,
             )
             generation_ids.append(program.generation)
-            patch_names.append(program.metadata["patch_name"])
+            patch_names.append(_program_patch_name(program))
             correct_programs.append(program.correct)
-            user_msg = META_STEP1_USER_MSG.replace(
-                "{individual_program_msg}", individual_program_msg
+            user_msg = _render_prompt_template(
+                META_STEP1_USER_MSG,
+                {"{individual_program_msg}": individual_program_msg},
             )
             user_messages.append(user_msg)
 
@@ -252,10 +263,13 @@ class AsyncMetaSummarizer:
         else:
             best_program_info = "*No best program information available.*"
 
-        user_msg = (
-            META_STEP2_USER_MSG.replace("{individual_summaries}", individual_summaries)
-            .replace("{previous_insights}", previous_insights)
-            .replace("{best_program_info}", best_program_info)
+        user_msg = _render_prompt_template(
+            META_STEP2_USER_MSG,
+            {
+                "{individual_summaries}": individual_summaries,
+                "{previous_insights}": previous_insights,
+                "{best_program_info}": best_program_info,
+            },
         )
 
         response = await self.async_llm_client.query(
@@ -290,13 +304,14 @@ class AsyncMetaSummarizer:
         else:
             best_program_info = "*No best program information available.*"
 
-        user_msg = (
-            META_STEP3_USER_MSG.replace("{global_insights}", global_insights)
-            .replace("{previous_recommendations}", previous_recommendations)
-            .replace(
-                "{max_recommendations}", str(self.sync_summarizer.max_recommendations)
-            )
-            .replace("{best_program_info}", best_program_info)
+        user_msg = _render_prompt_template(
+            META_STEP3_USER_MSG,
+            {
+                "{global_insights}": global_insights,
+                "{previous_recommendations}": previous_recommendations,
+                "{max_recommendations}": str(self.sync_summarizer.max_recommendations),
+                "{best_program_info}": best_program_info,
+            },
         )
 
         response = await self.async_llm_client.query(
@@ -389,20 +404,20 @@ class AsyncMetaSummarizer:
         output_str = self.sync_summarizer.format_meta_output()
 
         if output_str:
-            # Create meta subdirectory if it doesn't exist
-            meta_dir = Path(results_dir) / "meta"
-            meta_dir.mkdir(parents=True, exist_ok=True)
-
             meta_path = (
-                meta_dir / f"meta_{self.sync_summarizer.total_programs_processed}.txt"
+                Path(results_dir)
+                / "meta"
+                / f"meta_{self.sync_summarizer.total_programs_processed}.txt"
             )
-            # Write file in thread pool to avoid blocking event loop
-            loop = asyncio.get_event_loop()
+            # Perform directory creation and file write in thread pool to avoid
+            # blocking the event loop.
+            loop = asyncio.get_running_loop()
             await loop.run_in_executor(None, self._write_file, meta_path, output_str)
             logger.info(f"Wrote meta output to {meta_path}")
 
     def _write_file(self, path: Path, content: str) -> None:
         """Helper to write file synchronously (for thread pool)."""
+        path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("w", encoding="utf-8") as f:
             f.write(content)
 
