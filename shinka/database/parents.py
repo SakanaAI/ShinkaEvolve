@@ -1,6 +1,7 @@
 import json
 import logging
 import sqlite3
+from _thread import LockType
 from abc import ABC, abstractmethod
 from typing import Optional, Callable, Any, Tuple
 import numpy as np  # type: ignore
@@ -703,7 +704,11 @@ class CombinedParentSelector:
         last_iteration: int = 0,
         update_metadata_func: Optional[Callable[[str, Optional[str]], None]] = None,
         get_best_program_func: Optional[Callable[..., Any]] = None,
+        pareto_rng: Optional[np.random.Generator] = None,
+        pareto_rng_lock: Optional[LockType] = None,
     ):
+        self._pareto_rng = pareto_rng
+        self._pareto_rng_lock = pareto_rng_lock
         self.cursor = cursor
         self.conn = conn
         self.config = config
@@ -794,6 +799,7 @@ class CombinedParentSelector:
     def sample_parent(self, island_idx: Optional[int] = None) -> Any:
         """Sample a parent using the configured sampling strategy."""
         strategy_name = self.config.parent_selection_strategy
+        strategy: ParentSamplingStrategy
 
         if strategy_name == "tournament":
             from .tournament import TournamentSamplingStrategy
@@ -802,6 +808,21 @@ class CombinedParentSelector:
                 self.cursor, self.conn, self.config, self.get_program,
                 self.best_program_id, island_idx,
             )
+        elif strategy_name == "pareto":
+            from .pareto import ParetoSamplingStrategy
+
+            strategy = ParetoSamplingStrategy(
+                self.cursor,
+                self.conn,
+                self.config,
+                self.get_program,
+                self.best_program_id,
+                island_idx,
+                rng=self._pareto_rng,
+                rng_lock=self._pareto_rng_lock,
+            )
+            # A standalone selector retains the strategy's seeded stream across calls.
+            self._pareto_rng = strategy.rng
         elif strategy_name == "power_law":
             strategy = PowerLawSamplingStrategy(
                 self.cursor,

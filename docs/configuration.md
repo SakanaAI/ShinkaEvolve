@@ -362,9 +362,14 @@ with a rate-limited warning; population and final snapshots remain authoritative
 | `stagnation_threshold` | `int` | `100` | No-improvement generations before spawn. |
 | `island_spawn_strategy` | `str` | `'initial'` | Spawn seed: `initial`, `best`, `archive_random`. |
 | `island_spawn_subtree_size` | `int` | `1` | Number of copied programs when spawning. |
-| `parent_selection_strategy` | `str` | `'weighted'` | Parent selector: `weighted`, `power_law`, `beam_search`, `tournament`. |
+| `parent_selection_strategy` | `str` | `'weighted'` | Parent selector: `weighted`, `power_law`, `beam_search`, `best_of_n`, `sequential`, `tournament`, `pareto`. |
 | `tournament_top_k` | `int` | `8` | Highest-scoring eligible archive entries considered by tournament selection. |
 | `tournament_num_draws` | `int` | `3` | Distinct uniform contestants; mutate one with the highest score. Must not exceed `tournament_top_k`. |
+| `pareto_objectives` | `Optional[List[Dict[str, Any]]]` | `None` | Objectives with a unique `metric`, a `direction` (`max` by default or `min`) and an optional `reference`. |
+| `pareto_tournament_size` | `int` | `2` | Positive number of distinct contestants, capped at the eligible pool size. |
+| `pareto_selection_mode` | `str` | `'tournament'` | Choose by crowded tournament or sample with `front_weighted` probabilities. |
+| `pareto_front_decay` | `float` | `0.5` | Per-rank weight multiplier in `(0, 1]` for `front_weighted`. |
+| `pareto_seed` | `Optional[int]` | `None` | Non-negative seed for Pareto parent draws only. By default draws use NumPy's global random stream. |
 | `exploitation_alpha` | `float` | `1.0` | Power-law strength for parent selection. |
 | `exploitation_ratio` | `float` | `0.2` | Probability of selecting from archive. |
 | `parent_selection_lambda` | `float` | `10.0` | Sigmoid sharpness for weighted parent selection. |
@@ -441,6 +446,54 @@ With distinct scores, rank r wins with probability
 Tournament(8,3) gives ranks 1–8 shares of 37.5%, 26.8%, 17.9%, 10.7%, 5.4%,
 1.8%, 0%, and 0%. See `examples/circle_packing/shinka_tournament.yaml` for a
 complete CLI configuration.
+
+#### Pareto multi-objective parent selection
+
+Use `pareto` to choose a mutation parent without changing archive retention
+or inspiration selection. This `shinka_run` configuration maximizes score
+and minimizes runtime. The evaluator must report a numeric `runtime_ms` in
+the `public` section of `metrics.json`.
+
+```yaml
+db:
+  parent_selection_strategy: pareto
+  pareto_objectives:
+    - {metric: combined_score, direction: max, reference: 0}
+    - {metric: public_metrics.runtime_ms, direction: min, reference: 1000}
+  pareto_seed: 42
+```
+
+With the default Hydra preset, use `db_config.parent_selection_strategy=pareto`
+and add new fields with `+`, for example `+db_config.pareto_seed=42`.
+Workers share one seeded stream per database. Concurrent requests can reach
+it in any order. The seed controls only Pareto draws, leaving island selection
+and inspirations independent.
+
+NSGA-II ranks correct programs with finite numeric values for every objective
+in the selected island's archive. If none qualify, it checks all correct
+programs on that island. If those programs also lack complete objectives,
+selection raises `ValueError`. Fix mode still applies when no program is correct.
+
+The first front contains all programs for which no other candidate is at least
+as good on every objective and strictly better on one. Removing that front
+reveals the next. A tournament favors earlier fronts, then greater crowding
+distance (more isolated points), then breaks ties uniformly. In
+`front_weighted` mode each program gets weight `pareto_front_decay ** rank`
+starting at rank zero, with up to twice that weight for greater isolation.
+
+Omit `pareto_objectives` to use the signs of nonzero `archive_criteria` weights
+(positive maximizes, negative minimizes), defaulting to maximizing
+`combined_score`. Other metrics include `complexity`, `loc`, `lloc`,
+`maintainability`, `nesting` and keys under `public_metrics`, `private_metrics`
+or `metadata`. A prefixed path checks the literal key before nested fields.
+Unprefixed custom keys search public then private metrics. Names are matched
+exactly. Each segment of a dotted path must be nonempty and have no leading
+or trailing whitespace.
+
+For up to six objectives, supply a reference for each in its original units
+to log exact hypervolume. Choose a low reference for scores to maximize and
+a high one for costs to minimize. References affect diagnostics only. The
+INFO log reports `null` when hypervolume is unavailable or overflows.
 
 ### Job Configs (`shinka.launch.*JobConfig`)
 

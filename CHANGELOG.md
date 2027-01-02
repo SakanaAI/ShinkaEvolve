@@ -6,6 +6,10 @@ All notable changes to `shinka-evolve` are documented in this file.
 
 ### Added
 
+- Add opt-in `parent_selection_strategy="pareto"` for island-local NSGA-II
+  parent selection. Choose a crowded tournament or front-weighted sampling,
+  with optional seeded draws and hypervolume logging. The default remains
+  `weighted`.
 - Add Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6
   (`claude-sonnet-5-6`) with bundled pricing, adaptive thinking support,
   Bedrock inference-profile routing, docs, and tests in PR #273. Thanks to
