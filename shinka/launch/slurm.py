@@ -40,6 +40,9 @@ CACHE_MANIFEST = DOCKER_CACHE_DIR / "cache_manifest.json"
 
 # track local jobs for status checks
 LOCAL_JOBS: dict[str, dict] = {}
+_LOCAL_GPU_LOCK = threading.Lock()
+# job_id -> (process_or_none, reserved_gpu_indices)
+_RESERVED_GPUS: dict[str, tuple[Optional[subprocess.Popen], tuple[str, ...]]] = {}
 
 
 def load_cache_manifest():
@@ -196,9 +199,9 @@ fi
     if mem is not None:
         sbatch_kwargs["mem"] = mem
 
-    additional_sbatch_params = ""
-    for k, v in sbatch_kwargs.items():
-        additional_sbatch_params += f"#SBATCH --{k}={v}"
+    additional_sbatch_params = "\n".join(
+        f"#SBATCH --{k}={v}" for k, v in sbatch_kwargs.items()
+    )
 
     batch_name = job_name or f"docker-{uuid.uuid4().hex[:6]}"
     seed_setup, command, seed_finish = render_seed_evaluator(
@@ -225,14 +228,17 @@ fi
         f.write(sbatch_script)
         sbatch_path = f.name
 
-    result = subprocess.run(
-        _sbatch_command(sbatch_path, job_name),
-        stdout=subprocess.PIPE,
-        check=True,
-        text=True,
-        timeout=command_timeout,
-        env=_seed_submission_env(seed_results_dir),
-    )
+    try:
+        result = subprocess.run(
+            _sbatch_command(sbatch_path, job_name),
+            stdout=subprocess.PIPE,
+            check=True,
+            text=True,
+            timeout=command_timeout,
+            env=_seed_submission_env(seed_results_dir),
+        )
+    finally:
+        Path(sbatch_path).unlink(missing_ok=True)
     # Slurm replies: "Submitted batch job <jobid>"
     job_id = result.stdout.strip().split()[-1]
     if verbose:
@@ -291,9 +297,9 @@ def submit_conda(
     if mem is not None:
         sbatch_kwargs["mem"] = mem
 
-    additional_sbatch_params = ""
-    for k, v in sbatch_kwargs.items():
-        additional_sbatch_params += f"#SBATCH --{k}={v}"
+    additional_sbatch_params = "\n".join(
+        f"#SBATCH --{k}={v}" for k, v in sbatch_kwargs.items()
+    )
 
     batch_name = job_name or f"conda-{uuid.uuid4().hex[:6]}"
     seed_setup, command, seed_finish = render_seed_evaluator(
@@ -334,6 +340,8 @@ def submit_conda(
         logger.info(f"Error failed to submit Conda job: {err_msg}")
         logger.info(f"Failed sbatch script: {sbatch_script}")
         raise
+    finally:
+        Path(sbatch_path).unlink(missing_ok=True)
 
     # Slurm replies: "Submitted batch job <jobid>"
     job_id = result.stdout.strip().split()[-1]
@@ -342,38 +350,72 @@ def submit_conda(
     return job_id
 
 
+def _prune_exited_gpu_reservations() -> set[str]:
+    """Drop exited local jobs and return GPU indices still reserved by live ones."""
+    finished = []
+    reserved: set[str] = set()
+    for jid, (proc, assigned) in _RESERVED_GPUS.items():
+        if proc is not None and proc.poll() is not None:
+            finished.append(jid)
+        else:
+            reserved.update(assigned)
+    for jid in finished:
+        del _RESERVED_GPUS[jid]
+    return reserved
+
+
 def launch_local_subprocess(
     job_id: str,
     cmd: list[str],
     gpus: int,
+    *,
+    poll_interval: float = 5.0,
 ):
-    """Wait for free gpus then launch async."""
+    """Wait for free gpus then launch async without mutating parent os.environ."""
 
     def runner():
         while True:
-            res = subprocess.run(
-                [
-                    "nvidia-smi",
-                    "--query-gpu=index,memory.used",
-                    "--format=csv,noheader,nounits",
-                ],
-                capture_output=True,
-                text=True,
-            )
-            lines = res.stdout.strip().splitlines()
-            free = []
-            for ln in lines:
-                idx, mem_used = [x.strip() for x in ln.split(",")]
-                if mem_used == "0":
-                    free.append(idx)
-            if len(free) >= gpus:
-                os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(free[:gpus])
-                proc = subprocess.Popen(cmd)
-                LOCAL_JOBS[job_id]["popen"] = proc
-                break
-            time.sleep(5)
+            with _LOCAL_GPU_LOCK:
+                if gpus <= 0:
+                    proc = subprocess.Popen(cmd)
+                    LOCAL_JOBS[job_id]["popen"] = proc
+                    return
 
-    LOCAL_JOBS[job_id] = {"popen": None}
+                reserved = _prune_exited_gpu_reservations()
+                try:
+                    res = subprocess.run(
+                        [
+                            "nvidia-smi",
+                            "--query-gpu=index,memory.used",
+                            "--format=csv,noheader,nounits",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                except (OSError, subprocess.CalledProcessError) as exc:
+                    logger.warning("nvidia-smi GPU query failed for %s: %s", job_id, exc)
+                    free: list[str] = []
+                else:
+                    free = []
+                    for ln in res.stdout.strip().splitlines():
+                        parts = ln.split(",")
+                        if len(parts) == 2 and parts[1].strip() == "0":
+                            free.append(parts[0].strip())
+
+                available = [idx for idx in free if idx not in reserved]
+                if len(available) >= gpus:
+                    selected = tuple(available[:gpus])
+                    child_env = os.environ.copy()
+                    child_env["CUDA_VISIBLE_DEVICES"] = ",".join(selected)
+                    proc = subprocess.Popen(cmd, env=child_env)
+                    _RESERVED_GPUS[job_id] = (proc, selected)
+                    LOCAL_JOBS[job_id]["popen"] = proc
+                    return
+            time.sleep(poll_interval)
+
+    with _LOCAL_GPU_LOCK:
+        LOCAL_JOBS[job_id] = {"popen": None}
     t = threading.Thread(target=runner, daemon=True)
     t.start()
 
@@ -401,12 +443,13 @@ def submit_local_docker(
     image_file = f"{image.replace('/', '_').replace(':', '_')}.tar"
     docker_env_flags = _render_env_docker_flags(eval_env)
     # build bash command with logging
+    cached_tar = shlex.quote(str(DOCKER_CACHE_DIR / image_file))
     full = (
-        f"if [ -f '{DOCKER_CACHE_DIR}/{image_file}' ]; then "
-        f"docker load < '{DOCKER_CACHE_DIR}/{image_file}'; "
-        f"else docker pull {image_name}; fi; "
+        f"if [ -f {cached_tar} ]; then "
+        f"docker load < {cached_tar}; "
+        f"else docker pull {shlex.quote(image_name)}; fi; "
         f"docker run --rm {docker_env_flags} "
-        f"{docker_flags} {image_name} "
+        f"{docker_flags} {shlex.quote(image_name)} "
         f"{shlex.join(cmd)} >> {shlex.quote(f'{log_dir}/job_log.out')} "
         f"2>> {shlex.quote(f'{log_dir}/job_log.err')}"
     )
