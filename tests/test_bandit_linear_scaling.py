@@ -65,3 +65,79 @@ def test_linear_mode_survives_decay(cls):
     assert np.isfinite(bandit._obs_min)
     assert np.isfinite(bandit._obs_max)
     assert bandit._have_obs_range()
+
+
+@pytest.mark.parametrize("cls", [AsymmetricUCB, ThompsonSampler])
+@pytest.mark.parametrize("low, high", [(100.0, 105.0), (-105.0, -100.0)])
+def test_linear_decay_ignores_unseen_arms_for_obs_range(cls, low, high):
+    bandit = cls(
+        n_arms=3,
+        seed=0,
+        auto_decay=0.95,
+        shift_by_baseline=False,
+        shift_by_parent=False,
+        asymmetric_scaling=False,
+        adaptive_scale=True,
+    )
+    bandit.update(0, reward=low)
+    bandit.update(0, reward=high)
+
+    # First reward decays once before the second arrives.
+    mean = (0.95 * low + high) / 1.95
+    assert bandit._obs_min == pytest.approx(0.95 * low + 0.05 * mean)
+    assert bandit._obs_max == pytest.approx(0.95 * high + 0.05 * mean)
+
+    two_arms = cls(
+        n_arms=3,
+        seed=0,
+        auto_decay=0.95,
+        shift_by_baseline=False,
+        shift_by_parent=False,
+        asymmetric_scaling=False,
+        adaptive_scale=True,
+    )
+    two_arms.update(0, reward=low)
+    two_arms.update(1, reward=high)
+    assert (two_arms._obs_min, two_arms._obs_max) == pytest.approx((low, high))
+
+
+@pytest.mark.parametrize("cls", [AsymmetricUCB, ThompsonSampler])
+@pytest.mark.parametrize("all_seen", [False, True])
+def test_asymmetric_linear_decay_keeps_obs_min_at_zero(cls, all_seen):
+    bandit = cls(
+        n_arms=3,
+        seed=0,
+        auto_decay=0.95,
+        shift_by_baseline=True,
+        shift_by_parent=False,
+        asymmetric_scaling=True,
+        exponential_base=None,
+        adaptive_scale=True,
+    )
+    bandit.set_baseline_score(0.0)
+    bandit.update(0, reward=10.0)
+    bandit.update(0, reward=12.0)
+    bandit.update(1, reward=8.0)
+    if all_seen:
+        bandit.update(2, reward=9.0)
+
+    assert bandit._obs_min == 0.0
+    prev_max = bandit._obs_max
+    bandit.decay(0.5)
+    assert bandit._obs_min == 0.0
+    assert bandit._obs_max <= prev_max
+    assert bandit._obs_max >= float(np.max(bandit._mean()[bandit.divs > 0.0]))
+
+
+@pytest.mark.parametrize("cls", [AsymmetricUCB, ThompsonSampler])
+def test_linear_decay_skips_when_no_finite_seen_means(cls):
+    bandit = _make(cls)
+    bandit._obs_min, bandit._obs_max = 2.0, 10.0
+    bandit.decay(0.5)
+    assert (bandit._obs_min, bandit._obs_max) == (2.0, 10.0)
+
+    bandit.update(0, reward=4.0)
+    bandit.s[0] = np.nan
+    bandit._obs_min, bandit._obs_max = 2.0, 10.0
+    bandit.decay(0.5)
+    assert (bandit._obs_min, bandit._obs_max) == (2.0, 10.0)

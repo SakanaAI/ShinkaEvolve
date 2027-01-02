@@ -1099,15 +1099,21 @@ class AsymmetricUCB(BanditBase):
         else:
             self.s = self.s * factor
             if self.adaptive_scale and self._have_obs_range():
-                means = self._mean()
-                self._obs_max = max(
-                    self._obs_max * factor + one_minus_factor * np.max(means),
-                    np.max(means),
-                )
-                self._obs_min = min(
-                    self._obs_min * factor + one_minus_factor * np.min(means),
-                    np.min(means),
-                )
+                seen = self.divs > 0.0
+                means = self._mean()[seen]
+                finite_means = means[np.isfinite(means)]
+                if finite_means.size > 0:
+                    mmax = float(np.max(finite_means))
+                    self._obs_max = max(
+                        self._obs_max * factor + one_minus_factor * mmax,
+                        mmax,
+                    )
+                    if not self.asymmetric_scaling:
+                        mmin = float(np.min(finite_means))
+                        self._obs_min = min(
+                            self._obs_min * factor + one_minus_factor * mmin,
+                            mmin,
+                        )
 
     def print_summary(self, console: Optional[Console] = None) -> None:
         names = self._arm_names or [str(i) for i in range(self._n_arms)]
@@ -1741,15 +1747,21 @@ class ThompsonSampler(BanditBase):
         else:
             self.s = self.s * factor
             if self.adaptive_scale and self._have_obs_range():
-                means = self._mean()
-                self._obs_max = max(
-                    self._obs_max * factor + one_minus * np.max(means),
-                    np.max(means),
-                )
-                self._obs_min = min(
-                    self._obs_min * factor + one_minus * np.min(means),
-                    np.min(means),
-                )
+                seen = self.divs > 0.0
+                means = self._mean()[seen]
+                finite_means = means[np.isfinite(means)]
+                if finite_means.size > 0:
+                    mmax = float(np.max(finite_means))
+                    self._obs_max = max(
+                        self._obs_max * factor + one_minus * mmax,
+                        mmax,
+                    )
+                    if not self.asymmetric_scaling:
+                        mmin = float(np.min(finite_means))
+                        self._obs_min = min(
+                            self._obs_min * factor + one_minus * mmin,
+                            mmin,
+                        )
 
         # decay back to prior
         self.alpha = self.a_prior + factor * (self.alpha - self.a_prior)
