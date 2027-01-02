@@ -2,7 +2,7 @@ import logging
 import math
 import numpy as np
 from abc import ABC, abstractmethod
-from typing import Optional, Union, Sequence, List, Any, Dict
+from typing import TYPE_CHECKING, Optional, Union, Sequence, List, Any, Dict
 from scipy.special import logsumexp
 from rich.table import Table
 from rich.console import Console
@@ -77,6 +77,15 @@ _FAILURES_KEPT_ON_LOAD = 0.5
 
 
 class BanditBase(ABC):
+    if TYPE_CHECKING:
+        # Only the learning samplers use the shared observation-range helpers.
+        adaptive_scale: bool
+        asymmetric_scaling: bool
+        divs: np.ndarray
+
+        def _mean(self) -> np.ndarray: ...
+        def _have_obs_range(self) -> bool: ...
+
     def __init__(
         self,
         n_arms: Optional[int] = None,
@@ -562,6 +571,26 @@ class BanditBase(ABC):
 
         self._obs_max = float(finite_means.max()) if finite_means.size > 0 else -np.inf
         self._obs_min = float(finite_means.min()) if finite_means.size > 0 else np.inf
+
+    def _decay_linear_obs_range(self, factor: float) -> None:
+        """Decay toward seen means, keeping the asymmetric lower bound at zero."""
+        if not (self.adaptive_scale and self._have_obs_range()):
+            return
+
+        seen = self.divs > 0.0
+        if not np.any(seen):
+            return
+        means = self._mean()[seen]
+        finite_means = means[np.isfinite(means)]
+        if finite_means.size == 0:
+            return
+
+        one_minus_factor = 1.0 - factor
+        mmax = float(np.max(finite_means))
+        self._obs_max = max(self._obs_max * factor + one_minus_factor * mmax, mmax)
+        if not self.asymmetric_scaling:
+            mmin = float(np.min(finite_means))
+            self._obs_min = min(self._obs_min * factor + one_minus_factor * mmin, mmin)
 
     def _reset_reward_sums(self) -> None:
         """Set reward sums and the observed range to their unseen-arm values."""
@@ -1073,9 +1102,9 @@ class AsymmetricUCB(BanditBase):
         if not (0.0 < factor <= 1.0):
             raise ValueError("factor must be in (0, 1]")
         self.divs = self.divs * factor
-        one_minus_factor = 1.0 - factor
         if self.use_exponential_scaling and self.asymmetric_scaling:
             # shrink in exp space to match original score scale
+            one_minus_factor = 1.0 - factor
             s = self.s
             with np.errstate(divide="ignore", invalid="ignore"):
                 log1p_term = np.where(
@@ -1098,16 +1127,7 @@ class AsymmetricUCB(BanditBase):
                 self._obs_max = max(obs_new, mmax)
         else:
             self.s = self.s * factor
-            if self.adaptive_scale and self._have_obs_range():
-                means = self._mean()
-                self._obs_max = max(
-                    self._obs_max * factor + one_minus_factor * np.max(means),
-                    np.max(means),
-                )
-                self._obs_min = min(
-                    self._obs_min * factor + one_minus_factor * np.min(means),
-                    np.min(means),
-                )
+            self._decay_linear_obs_range(factor)
 
     def print_summary(self, console: Optional[Console] = None) -> None:
         names = self._arm_names or [str(i) for i in range(self._n_arms)]
@@ -1711,13 +1731,13 @@ class ThompsonSampler(BanditBase):
         if not (0.0 < factor <= 1.0):
             raise ValueError("factor must be in (0, 1]")
         self.divs = self.divs * factor
-        one_minus = 1.0 - factor
 
         if self.use_exponential_scaling and self.asymmetric_scaling:
             # shrink in exp space to match original score scale. Arms that have
             # never been updated sit at s = -inf, and np.where evaluates both
             # branches, so the unused branch computes -inf + inf for them; the
             # result is discarded, so silence it as AsymmetricUCB.decay does.
+            one_minus = 1.0 - factor
             s = self.s
             with np.errstate(divide="ignore", invalid="ignore"):
                 log1p_term = np.where(
@@ -1740,16 +1760,7 @@ class ThompsonSampler(BanditBase):
                 self._obs_max = max(obs_new, mmax)
         else:
             self.s = self.s * factor
-            if self.adaptive_scale and self._have_obs_range():
-                means = self._mean()
-                self._obs_max = max(
-                    self._obs_max * factor + one_minus * np.max(means),
-                    np.max(means),
-                )
-                self._obs_min = min(
-                    self._obs_min * factor + one_minus * np.min(means),
-                    np.min(means),
-                )
+            self._decay_linear_obs_range(factor)
 
         # decay back to prior
         self.alpha = self.a_prior + factor * (self.alpha - self.a_prior)
