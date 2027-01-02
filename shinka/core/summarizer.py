@@ -2,8 +2,10 @@ from dataclasses import replace
 from typing import Any, List, Optional, Tuple
 import logging
 import json
+import os
 import random
 import re
+import tempfile
 from pathlib import Path
 from shinka.database import Program
 from shinka.llm import LLMClient
@@ -18,6 +20,30 @@ from shinka.prompts import (
 )
 
 logger = logging.getLogger(__name__)
+
+_REC_ITEM_RE = re.compile(r"^\s*(?:\d+[.)]\s+|[-*•]\s+)")
+_REC_PREFIX_RE = re.compile(r"^\s*(?:\d+[.)]\s+|[-*•]\s+)")
+
+
+def _render_prompt_template(template: str, replacements: dict[str, str]) -> str:
+    """Substitute prompt placeholders in a single pass so inserted code or text
+    cannot trigger secondary replacements on later placeholders."""
+    if not replacements:
+        return template
+    pattern = re.compile(
+        "|".join(re.escape(key) for key in sorted(replacements, key=len, reverse=True))
+    )
+    return pattern.sub(lambda match: replacements[match.group(0)], template)
+
+
+def _program_patch_name(program: Program) -> str:
+    """Return the program's patch_name safely even when metadata is None or sparse."""
+    metadata = program.metadata
+    if isinstance(metadata, dict):
+        patch_name = metadata.get("patch_name")
+        if patch_name is not None:
+            return str(patch_name)
+    return "unknown"
 
 # File in the run directory that carries the meta state across sessions.
 META_STATE_FILENAME = "meta_memory.json"
@@ -77,13 +103,24 @@ class MetaSummarizer:
         self.meta_recommendations_history = []
 
         # Track programs evaluated since last meta query for persistent memory
-        self.evaluated_since_last_meta: List[Program] = []
+        self._evaluated_since_last_meta: List[Program] = []
+        self._tracked_program_ids: set[str] = set()
 
         # Track the accumulated count of programs processed in meta updates
         self.total_programs_processed = 0
 
         # Where the state is saved after every change (None: not persisted)
         self._state_path: Optional[Path] = None
+
+    @property
+    def evaluated_since_last_meta(self) -> List[Program]:
+        """Programs evaluated since the last meta update."""
+        return self._evaluated_since_last_meta
+
+    @evaluated_since_last_meta.setter
+    def evaluated_since_last_meta(self, programs: List[Program]) -> None:
+        self._evaluated_since_last_meta = programs
+        self._tracked_program_ids = {prog.id for prog in programs}
 
     def persist_state_in(self, results_dir: str) -> None:
         """Keep the meta state on disk in the run directory from now on."""
@@ -171,13 +208,18 @@ class MetaSummarizer:
             f"Evaluating program {program.id} for meta memory: "
             f"correct={program.correct}"
         )
-        if any(tracked.id == program.id for tracked in self.evaluated_since_last_meta):
+        if len(self._tracked_program_ids) != len(self._evaluated_since_last_meta):
+            self._tracked_program_ids = {
+                tracked.id for tracked in self._evaluated_since_last_meta
+            }
+        if program.id in self._tracked_program_ids:
             # A resumed run can replay a program the restored state already holds.
             return
 
         # Track ALL evaluated programs (both correct and incorrect)
         # for meta learning
-        self.evaluated_since_last_meta.append(program)
+        self._evaluated_since_last_meta.append(program)
+        self._tracked_program_ids.add(program.id)
         logger.info(
             f"Added program {program.id} to meta memory tracking "
             f"(correct={program.correct}, "
@@ -237,12 +279,15 @@ class MetaSummarizer:
             return None, 0.0
 
         total_meta_cost = 0.0
+        summarized_indices: set[int] = set()
 
         try:
             # Step 1: Create individual program summaries
-            individual_summaries, step1_cost = self._step1_individual_summaries(
-                programs_to_analyze
-            )
+            (
+                individual_summaries,
+                step1_cost,
+                summarized_indices,
+            ) = self._step1_individual_summaries_with_indices(programs_to_analyze)
             total_meta_cost += step1_cost
             if not individual_summaries:
                 logger.error("Step 1 failed - no individual summaries generated")
@@ -291,12 +336,18 @@ class MetaSummarizer:
             logger.error(f"Failed to complete 3-step meta-analysis: {e}")
             return None, total_meta_cost
 
-        # Clear the evaluated programs list immediately after processing
-        # This ensures that only programs added AFTER this meta update
-        # will be saved as "unprocessed" programs
-        num_processed = len(self.evaluated_since_last_meta)
+        # Remove only the programs that were actually summarized in Step 1,
+        # keeping failed/skipped programs and any programs appended while LLM
+        # calls were running.
+        summarized_ids = {programs_to_analyze[idx].id for idx in summarized_indices}
+        remaining = [
+            program
+            for program in self._evaluated_since_last_meta
+            if program.id not in summarized_ids
+        ]
+        num_processed = len(self._evaluated_since_last_meta) - len(remaining)
         self.total_programs_processed += num_processed
-        self.evaluated_since_last_meta = []
+        self.evaluated_since_last_meta = remaining
         logger.info(
             f"Processed and cleared {num_processed} programs from meta memory "
             f"(total processed: {self.total_programs_processed})"
@@ -355,9 +406,18 @@ class MetaSummarizer:
         self, programs_to_analyze: List[Program]
     ) -> Tuple[Optional[str], float]:
         """Step 1: Create individual summaries for each program using batch queries."""
+        summary, cost, _ = self._step1_individual_summaries_with_indices(
+            programs_to_analyze
+        )
+        return summary, cost
+
+    def _step1_individual_summaries_with_indices(
+        self, programs_to_analyze: List[Program]
+    ) -> Tuple[Optional[str], float, set[int]]:
+        """Step 1 helper returning combined summaries, total cost, and summarized indices."""
         if not programs_to_analyze:
             logger.warning("No programs to analyze in Step 1")
-            return None, 0.0
+            return None, 0.0, set()
 
         # Create individual program messages for batch processing
         user_messages, generation_ids, patch_names, correct_programs = [], [], [], []
@@ -368,10 +428,11 @@ class MetaSummarizer:
                 include_text_feedback=self.use_text_feedback,
             )
             generation_ids.append(program.generation)
-            patch_names.append(program.metadata["patch_name"])
+            patch_names.append(_program_patch_name(program))
             correct_programs.append(program.correct)
-            user_msg = META_STEP1_USER_MSG.replace(
-                "{individual_program_msg}", individual_program_msg
+            user_msg = _render_prompt_template(
+                META_STEP1_USER_MSG,
+                {"{individual_program_msg}": individual_program_msg},
             )
             user_messages.append(user_msg)
 
@@ -386,16 +447,20 @@ class MetaSummarizer:
 
         if not responses:
             logger.error("Step 1: Failed to get responses from meta LLM client")
-            return None, 0.0
+            return None, 0.0, set()
 
         # Combine all individual summaries
         total_cost = 0.0
         summaries_with_gen = []
+        summarized_indices: set[int] = set()
         for original_index, response in responses:
             if response is not None:
                 total_cost += response.cost or 0.0
-            if response and response.content:
-                program_summary = response.content.strip()
+            program_summary = (
+                response.content.strip() if response and response.content else ""
+            )
+            if program_summary:
+                summarized_indices.add(original_index)
                 program_summary += "\n**Program Identifier:** "
                 program_summary += (
                     f"Generation {generation_ids[original_index]} - "
@@ -413,7 +478,7 @@ class MetaSummarizer:
 
         if not combined_summaries:
             logger.error("Step 1: No valid summaries generated")
-            return None, total_cost
+            return None, total_cost, summarized_indices
 
         # Join all summaries with double newlines
         final_summary = "\n\n".join(combined_summaries)
@@ -421,7 +486,7 @@ class MetaSummarizer:
             f"==> Step 1 - {len(combined_summaries)}/{num_programs} "
             f"individual summaries generated (cost: ${total_cost:.4f})"
         )
-        return final_summary, total_cost
+        return final_summary, total_cost, summarized_indices
 
     def _step2_global_insights(
         self, individual_summaries: str, best_program: Optional[Program] = None
@@ -431,8 +496,6 @@ class MetaSummarizer:
 
         # Format best program information
         if best_program:
-            from shinka.prompts import construct_individual_program_msg
-
             best_program_info = construct_individual_program_msg(
                 best_program,
                 language=self.language,
@@ -441,10 +504,13 @@ class MetaSummarizer:
         else:
             best_program_info = "*No best program information available.*"
 
-        user_msg = (
-            META_STEP2_USER_MSG.replace("{individual_summaries}", individual_summaries)
-            .replace("{previous_insights}", previous_insights)
-            .replace("{best_program_info}", best_program_info)
+        user_msg = _render_prompt_template(
+            META_STEP2_USER_MSG,
+            {
+                "{individual_summaries}": individual_summaries,
+                "{previous_insights}": previous_insights,
+                "{best_program_info}": best_program_info,
+            },
         )
         llm_params = self.meta_llm_client.get_kwargs()
         response = self.meta_llm_client.query(
@@ -471,8 +537,6 @@ class MetaSummarizer:
 
         # Format best program information
         if best_program:
-            from shinka.prompts import construct_individual_program_msg
-
             best_program_info = construct_individual_program_msg(
                 best_program,
                 language=self.language,
@@ -481,11 +545,14 @@ class MetaSummarizer:
         else:
             best_program_info = "*No best program information available.*"
 
-        user_msg = (
-            META_STEP3_USER_MSG.replace("{global_insights}", global_insights)
-            .replace("{previous_recommendations}", previous_recommendations)
-            .replace("{max_recommendations}", str(self.max_recommendations))
-            .replace("{best_program_info}", best_program_info)
+        user_msg = _render_prompt_template(
+            META_STEP3_USER_MSG,
+            {
+                "{global_insights}": global_insights,
+                "{previous_recommendations}": previous_recommendations,
+                "{max_recommendations}": str(self.max_recommendations),
+                "{best_program_info}": best_program_info,
+            },
         )
 
         llm_params = self.meta_llm_client.get_kwargs()
@@ -551,15 +618,14 @@ class MetaSummarizer:
             logger.info("No meta recommendations available to sample from")
             return None
 
-        # Parse numbered recommendations (format: "1. ...\n2. ...\n3. ...")
-        pattern = r"^\d+\.\s+"
+        # Parse numbered or bulleted recommendations (e.g. "1. ", "1) ", "• ", "- ")
         lines = self.meta_recommendations.strip().split("\n")
 
         # Group lines into recommendations (handle multi-line recommendations)
         recommendations = []
         current_rec = []
         for line in lines:
-            if re.match(pattern, line):
+            if _REC_ITEM_RE.match(line):
                 if current_rec:
                     recommendations.append("\n".join(current_rec))
                 current_rec = [line]
@@ -572,9 +638,9 @@ class MetaSummarizer:
             logger.debug("No parseable recommendations found")
             return None
 
-        # Sample one randomly and remove the leading number (e.g., "1. ")
+        # Sample one randomly and remove the leading list marker (e.g., "1. " or "• ")
         sampled = random.choice(recommendations)
-        sampled = re.sub(r"^\d+\.\s*", "", sampled)
+        sampled = _REC_PREFIX_RE.sub("", sampled, count=1)
         logger.info(
             f"Sampled 1 recommendation from {len(recommendations)} total: "
             f"{sampled[:80]}..."
@@ -603,10 +669,10 @@ class MetaSummarizer:
         return "\n".join(context_parts)
 
     def _count_recommendations(self, text: str) -> int:
-        """Count recommendation items (lines starting with •)."""
+        """Count recommendation items (numbered or bulleted lines)."""
         if not text:
             return 0
-        return len([line for line in text.split("\n") if line.strip().startswith("•")])
+        return sum(1 for line in text.split("\n") if _REC_ITEM_RE.match(line))
 
     def save_meta_state(self, filepath: str) -> None:
         """Save the meta state to a file.
@@ -646,14 +712,25 @@ class MetaSummarizer:
             # Ensure directory exists
             filepath_obj = Path(filepath)
             filepath_obj.parent.mkdir(parents=True, exist_ok=True)
-            # Write to temporary file first, then rename for atomic operation
-            temp_filepath = filepath_obj.with_suffix(".tmp")
-
-            with open(temp_filepath, "w", encoding="utf-8") as f:
-                json.dump(meta_data, f, indent=2, default=str)
-
-            # Atomic rename
-            temp_filepath.replace(filepath_obj)
+            # Write to a unique temporary file in the same directory, then
+            # atomically replace so concurrent saves do not collide on one .tmp.
+            fd, temp_name = tempfile.mkstemp(
+                dir=str(filepath_obj.parent),
+                prefix=f".{filepath_obj.name}.",
+                suffix=".tmp",
+            )
+            temp_filepath = Path(temp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(meta_data, f, indent=2, default=str)
+                temp_filepath.replace(filepath_obj)
+            except Exception:
+                if temp_filepath.exists():
+                    try:
+                        temp_filepath.unlink()
+                    except OSError:
+                        pass
+                raise
 
             saved_count = len(unprocessed_programs_data)
 
