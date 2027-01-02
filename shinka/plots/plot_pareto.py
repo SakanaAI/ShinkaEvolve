@@ -7,6 +7,195 @@ import numpy as np
 from .plot_evals import _wrap_text
 
 
+def _descending_key(col: np.ndarray) -> np.ndarray:
+    """Return an order-reversing sort key for any finite numeric 1D array.
+
+    Uses bitwise NOT for integer dtypes so INT_MIN / INT_MAX never overflow
+    under unary negation while preserving exact 64-bit ordering.
+    """
+    if np.issubdtype(col.dtype, np.integer):
+        return ~col
+    return -col
+
+
+def _pareto_mask_2d(finite_points: np.ndarray) -> np.ndarray:
+    """Exact O(N log N) vectorized Pareto mask for finite 2D maximization points."""
+    n = finite_points.shape[0]
+    if n <= 1:
+        return np.ones(n, dtype=bool)
+
+    # Sort by objective 0 descending, then objective 1 descending.
+    order = np.lexsort(
+        (_descending_key(finite_points[:, 1]), _descending_key(finite_points[:, 0]))
+    )
+    xs = finite_points[order, 0]
+    ys = finite_points[order, 1]
+
+    # Running maximum of y strictly before each position (across earlier x-groups).
+    # Index 0 is always unbeaten, so initializing prev_max_y[0] = ys[0] keeps the
+    # native dtype (works for integer as well as floating-point arrays).
+    prev_max_y = np.empty(n, dtype=ys.dtype)
+    prev_max_y[0] = ys[0]
+    prev_max_y[1:] = np.maximum.accumulate(ys[:-1])
+
+    # Inclusive running maximum of y across all positions up to k.
+    group_best_y = np.maximum.accumulate(ys)
+
+    is_new_x = np.empty(n, dtype=bool)
+    is_new_x[0] = True
+    is_new_x[1:] = xs[1:] != xs[:-1]
+    group_id = np.cumsum(is_new_x) - 1
+
+    # A group leader is unbeaten iff its y strictly exceeds every earlier x-group's y
+    # (the very first group is always unbeaten, even when ys[0] is the dtype minimum).
+    beats_prev = ys > prev_max_y
+    beats_prev[0] = True
+
+    unbeaten_group = np.maximum.accumulate(np.where(beats_prev, group_id, -1))
+    sorted_keep = (ys == group_best_y) & (unbeaten_group == group_id)
+
+    mask = np.empty(n, dtype=bool)
+    mask[order] = sorted_keep
+    return mask
+
+
+def _dominated_by_matrix(
+    dominators: np.ndarray, candidates: np.ndarray
+) -> np.ndarray:
+    """Return bool vector of `candidates` dominated by at least one row in `dominators`.
+
+    Assumes `dominators` and `candidates` share no identical rows so `all(d >= c)`
+    implies `any(d > c)`.
+    """
+    dim = dominators.shape[1]
+    ge = dominators[:, 0:1] >= candidates[:, 0]
+    for d in range(1, dim):
+        ge &= dominators[:, d : d + 1] >= candidates[:, d]
+        if not ge.any():
+            return np.zeros(candidates.shape[0], dtype=bool)
+    return ge.any(axis=0)
+
+
+def _filter_dominated_by(
+    candidates: np.ndarray, dominators: np.ndarray
+) -> np.ndarray:
+    """Return bool mask of `candidates` NOT dominated by any point in `dominators`.
+
+    Both inputs must contain distinct finite rows so `all(d >= c)` implies `any(d > c)`.
+    """
+    n_cand = candidates.shape[0]
+    if n_cand == 0:
+        return np.empty(0, dtype=bool)
+    n_dom = dominators.shape[0]
+    if n_dom == 0:
+        return np.ones(n_cand, dtype=bool)
+
+    if n_dom * n_cand <= 32768:
+        return ~_dominated_by_matrix(dominators, candidates)
+
+    alive = np.ones(n_cand, dtype=bool)
+    dom_block = 128
+    cand_t = candidates.T  # (dim, n_cand)
+    dom_t = dominators.T  # (dim, n_dom)
+
+    for start in range(0, n_dom, dom_block):
+        alive_idx = np.flatnonzero(alive)
+        if alive_idx.size == 0:
+            break
+        end = min(start + dom_block, n_dom)
+        if dom_t[0, start] < cand_t[0, alive_idx[-1]]:
+            break
+        dom = _dominated_by_matrix(dom_t[:, start:end], cand_t[:, alive_idx])
+        if dom.any():
+            sub_alive = alive[alive_idx]
+            sub_alive[dom] = False
+            alive[alive_idx] = sub_alive
+    return alive
+
+
+def _pareto_mask_nd(finite_points: np.ndarray) -> np.ndarray:
+    """Exact vectorized batch-pruned skyline for finite D>=3 maximization points."""
+    n, dim = finite_points.shape
+    if n <= 1:
+        return np.ones(n, dtype=bool)
+
+    # Sort lexicographically descending so no later point can dominate an earlier one.
+    order = np.lexsort(tuple(_descending_key(finite_points[:, d]) for d in range(dim - 1, -1, -1)))
+    sorted_pts = finite_points[order]
+
+    # Deduplicate adjacent identical rows in O(N * D) instead of O(N log N) void-sort.
+    is_first = np.empty(n, dtype=bool)
+    is_first[0] = True
+    is_first[1:] = np.any(sorted_pts[1:] != sorted_pts[:-1], axis=1)
+
+    num_unique = int(np.count_nonzero(is_first))
+    if num_unique <= 1:
+        return np.ones(n, dtype=bool)
+
+    sorted_unique = sorted_pts[is_first]
+    unique_keep = np.zeros(num_unique, dtype=bool)
+    unique_keep[0] = True
+
+    # Preallocated amortized-O(1) buffer for the active Pareto frontier.
+    cap = min(num_unique, 128)
+    front_buf = np.empty((cap, dim), dtype=sorted_unique.dtype)
+    front_buf[0] = sorted_unique[0]
+    front_len = 1
+
+    def _append_front(rows: np.ndarray) -> None:
+        nonlocal cap, front_buf, front_len
+        k = rows.shape[0]
+        needed = front_len + k
+        if needed > cap:
+            new_cap = max(cap * 2, needed)
+            new_buf = np.empty((new_cap, dim), dtype=front_buf.dtype)
+            new_buf[:front_len] = front_buf[:front_len]
+            front_buf = new_buf
+            cap = new_cap
+        front_buf[front_len:needed] = rows
+        front_len = needed
+
+    # Process in cache-resident blocks: first prune intra-block dominated points
+    # in one SIMD matrix comparison, then filter only the block's survivors
+    # against the running frontier.
+    block_size = 256
+    for start in range(1, num_unique, block_size):
+        chunk = sorted_unique[start : min(start + block_size, num_unique)]
+        m = chunk.shape[0]
+        if m > 1:
+            # Intra-block dominance (rows are unique so diagonal is excluded).
+            c_t = chunk.T
+            ge = c_t[0, :, None] >= c_t[0, None, :]
+            for d in range(1, dim):
+                ge &= c_t[d, :, None] >= c_t[d, None, :]
+                if not ge.any():
+                    break
+            if ge.any():
+                np.fill_diagonal(ge, False)
+                local_keep = ~ge.any(axis=0)
+            else:
+                local_keep = np.ones(m, dtype=bool)
+            survivors_idx = np.flatnonzero(local_keep)
+        else:
+            survivors_idx = np.array([0], dtype=np.intp)
+
+        if front_len > 0:
+            not_dom = _filter_dominated_by(chunk[survivors_idx], front_buf[:front_len])
+            final_idx = survivors_idx[not_dom]
+        else:
+            final_idx = survivors_idx
+
+        if final_idx.size > 0:
+            unique_keep[start + final_idx] = True
+            _append_front(chunk[final_idx])
+
+    # Propagate each unique representative's Pareto status to all its exact duplicates.
+    rep_unique_idx = np.cumsum(is_first) - 1
+    mask = np.empty(n, dtype=bool)
+    mask[order] = unique_keep[rep_unique_idx]
+    return mask
+
+
 # Helper function to identify Pareto-optimal points
 # Assumes higher values are better for all metrics
 def get_pareto_mask(points: np.ndarray) -> np.ndarray:
@@ -20,20 +209,39 @@ def get_pareto_mask(points: np.ndarray) -> np.ndarray:
     :param points: An (n_points, n_objectives) NumPy array.
     :return: A (n_points, ) boolean NumPy array indicating Pareto optimality.
     """
-    num_points = points.shape[0]
-    is_pareto = np.ones(num_points, dtype=bool)
-    for i in range(num_points):
-        if not is_pareto[i]:  # If already marked as dominated, skip
-            continue
-        for j in range(num_points):
-            if i == j:
-                continue
+    pts = np.asarray(points)
+    num_points = pts.shape[0]
+    if num_points <= 1:
+        return np.ones(num_points, dtype=bool)
+    num_objectives = pts.shape[1]
+    if num_objectives == 0:
+        return np.ones(num_points, dtype=bool)
+    if num_objectives == 1:
+        col = pts[:, 0]
+        finite = ~np.isnan(col)
+        mask = np.ones(num_points, dtype=bool)
+        if finite.any():
+            mask[finite] = col[finite] == np.max(col[finite])
+        return mask
 
-            # Check if point j dominates point i
-            if np.all(points[j] >= points[i]) and np.any(points[j] > points[i]):
-                is_pareto[i] = False  # Point i is dominated by point j
-                break
-    return is_pareto
+    # Any point with a NaN objective cannot dominate or be dominated under IEEE-754
+    # comparisons (`NaN >= x` and `x >= NaN` are both False), so it is always kept.
+    finite_mask = ~np.isnan(pts).any(axis=1)
+    is_pareto = np.ones(num_points, dtype=bool)
+    if not finite_mask.all():
+        if not finite_mask.any():
+            return is_pareto
+        finite_indices = np.flatnonzero(finite_mask)
+        finite_pts = pts[finite_indices]
+        if num_objectives == 2:
+            is_pareto[finite_indices] = _pareto_mask_2d(finite_pts)
+        else:
+            is_pareto[finite_indices] = _pareto_mask_nd(finite_pts)
+        return is_pareto
+
+    if num_objectives == 2:
+        return _pareto_mask_2d(pts)
+    return _pareto_mask_nd(pts)
 
 
 def _place_pareto_annotations_with_connections(
