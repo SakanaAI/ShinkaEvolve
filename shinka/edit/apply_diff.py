@@ -163,27 +163,64 @@ class _LineMatch(NamedTuple):
     indent_chars: Optional[str] = None
 
 
+_EVOLVE_MARKER_LINE_RE = re.compile(
+    r"^(?:"
+    r"\s*(?:#|//|!)\s*EVOLVE-BLOCK-(?:START|END)\s*"
+    r"|\s*<!--\s*EVOLVE-BLOCK-(?:START|END)\s*-->\s*"
+    r"|\s*\(\*\s*EVOLVE-BLOCK-(?:START|END)\s*\*\)\s*"
+    r"|\s*EVOLVE-BLOCK-(?:START|END)\s*"
+    r")$",
+    re.MULTILINE,
+)
+
+
 def _split_lines(text: str, breaks: Iterable[int]) -> tuple[list[str], list[int]]:
     """Split text into lines and return them with their start offsets.
 
     Lines end at a newline and, in addition, at every offset in ``breaks``.
     """
-    lines = []
-    starts = []
-    line_start = 0
     pending_breaks = sorted(set(breaks))
+    if not pending_breaks:
+        raw_lines = text.split("\n")
+        starts = []
+        pos = 0
+        for line in raw_lines:
+            starts.append(pos)
+            pos += len(line) + 1
+        return raw_lines, starts
+
+    lines: list[str] = []
+    starts: list[int] = []
+    line_start = 0
+    num_breaks = len(pending_breaks)
+    b_idx = 0
     for line in text.split("\n"):
         line_end = line_start + len(line)
-        cuts = [b for b in pending_breaks if line_start < b < line_end]
-        for start, end in zip([line_start, *cuts], [*cuts, line_end]):
-            lines.append(text[start:end])
-            starts.append(start)
+        while b_idx < num_breaks and pending_breaks[b_idx] <= line_start:
+            b_idx += 1
+        if b_idx < num_breaks and pending_breaks[b_idx] < line_end:
+            cuts = []
+            while b_idx < num_breaks and pending_breaks[b_idx] < line_end:
+                cuts.append(pending_breaks[b_idx])
+                b_idx += 1
+            prev = line_start
+            for cut in cuts:
+                lines.append(text[prev:cut])
+                starts.append(prev)
+                prev = cut
+            lines.append(text[prev:line_end])
+            starts.append(prev)
+        else:
+            lines.append(text[line_start:line_end])
+            starts.append(line_start)
         line_start = line_end + 1
     return lines, starts
 
 
 def _comment_openers(text: str) -> tuple[str, ...]:
     """How a comment starts in the file's language, read off its EVOLVE markers."""
+    if "EVOLVE-BLOCK" not in text:
+        return ()
     return tuple({match.group(1) for match in _MARKER_COMMENT_OPENER.finditer(text)})
 
 
@@ -193,6 +230,168 @@ def _is_code_then_comment(line: str, code: str, comment_openers: Sequence[str]) 
         return False
     rest = line[len(code) :].lstrip()
     return any(rest.startswith(opener) for opener in comment_openers)
+
+
+def _iter_exact_line_matches(
+    search_lines: list[str],
+    original_text: str,
+    lines: list[str],
+    starts: list[int],
+    stripped: list[str],
+) -> Iterator[_LineMatch]:
+    """Yield looseness=0 matches where `stripped[index:index+count] == search_lines`."""
+    count = len(search_lines)
+    num_candidates = len(lines) - count + 1
+    if num_candidates <= 0:
+        return
+    first_line = search_lines[0]
+    if count == 1:
+        for index in range(num_candidates):
+            if stripped[index] == first_line:
+                pos = starts[index]
+                end = pos + len(first_line)
+                yield _LineMatch(original_text[pos:end], pos, end)
+        return
+
+    tail = search_lines[1:]
+    last_idx = count - 1
+    for index in range(num_candidates):
+        if stripped[index] == first_line and stripped[index + 1 : index + count] == tail:
+            pos = starts[index]
+            end = starts[index + last_idx] + len(stripped[index + last_idx])
+            yield _LineMatch(original_text[pos:end], pos, end)
+
+
+def _iter_comment_stripped_matches(
+    search_lines: list[str],
+    original_text: str,
+    lines: list[str],
+    starts: list[int],
+    stripped: list[str],
+    comment_openers: Sequence[str],
+) -> Iterator[_LineMatch]:
+    """Yield looseness=1 matches where lines match `search_lines` without trailing comments."""
+    if not comment_openers:
+        return
+    count = len(search_lines)
+    num_candidates = len(lines) - count + 1
+    if num_candidates <= 0:
+        return
+
+    first_code = search_lines[0]
+    first_code_has_text = bool(first_code.strip())
+    last_code = search_lines[-1]
+    last_idx = count - 1
+
+    for index in range(num_candidates):
+        line0 = stripped[index]
+        if line0 != first_code and not (
+            first_code_has_text
+            and line0.startswith(first_code)
+            and _is_code_then_comment(line0, first_code, comment_openers)
+        ):
+            continue
+
+        if count == 1:
+            if line0 == first_code:
+                continue
+        else:
+            matched = True
+            exact = line0 == first_code
+            for offset in range(1, count):
+                line_k = stripped[index + offset]
+                code_k = search_lines[offset]
+                if line_k == code_k:
+                    continue
+                exact = False
+                if not (
+                    code_k.strip()
+                    and line_k.startswith(code_k)
+                    and _is_code_then_comment(line_k, code_k, comment_openers)
+                ):
+                    matched = False
+                    break
+            if not matched or exact:
+                continue
+
+        pos = starts[index]
+        end = starts[index + last_idx] + len(last_code)
+        yield _LineMatch(original_text[pos:end], pos, end, looseness=1)
+
+
+def _iter_reindented_matches(
+    search_text: str,
+    search_lines: list[str],
+    first_search_line: str,
+    original_text: str,
+    lines: list[str],
+    starts: list[int],
+    stripped: list[str],
+) -> Iterator[_LineMatch]:
+    """Yield looseness=2 matches found by shifting base indentation of `search_text`."""
+    count = len(search_lines)
+    num_candidates = len(lines) - count + 1
+    if num_candidates <= 0:
+        return
+
+    first_stripped_len = len(first_search_line)
+    base_indent = _indent_of(search_lines[0])
+    last_idx = count - 1
+
+    for index in range(num_candidates):
+        line = lines[index]
+        if len(line) < first_stripped_len or line.strip() != first_search_line:
+            continue
+        line_indent = _indent_of(line)
+        indent_offset = line_indent - base_indent
+        indent_chars = line[:line_indent]
+        shifted = _shift_indentation(search_text, indent_offset, indent_chars)
+        shifted_lines = shifted.split("\n")
+        if shifted_lines == search_lines:
+            continue  # same as the unshifted block, handled above
+        if stripped[index : index + count] == shifted_lines:
+            pos = starts[index]
+            end = starts[index + last_idx] + len(stripped[index + last_idx])
+            yield _LineMatch(
+                original_text[pos:end],
+                pos,
+                end,
+                looseness=2,
+                indent_offset=indent_offset,
+                indent_chars=indent_chars,
+            )
+
+
+def _iter_missing_indent_matches(
+    search_lines: list[str],
+    original_text: str,
+    lines: list[str],
+    starts: list[int],
+    stripped: list[str],
+) -> Iterator[_LineMatch]:
+    """Yield looseness=3 matches where only the first line lost leading whitespace."""
+    count = len(search_lines)
+    num_candidates = len(lines) - count + 1
+    if num_candidates <= 0:
+        return
+
+    first_line = search_lines[0]
+    first_len = len(first_line)
+    tail = search_lines[1:]
+    last_idx = count - 1
+
+    for index in range(num_candidates):
+        line = stripped[index]
+        missing_indent = len(line) - first_len
+        if (
+            missing_indent > 0
+            and line.endswith(first_line)
+            and not line[:missing_indent].strip()
+            and (count == 1 or stripped[index + 1 : index + count] == tail)
+        ):
+            pos = starts[index] + missing_indent
+            end = starts[index + last_idx] + len(stripped[index + last_idx])
+            yield _LineMatch(original_text[pos:end], pos, end, looseness=3)
 
 
 def _iter_line_matches(
@@ -224,31 +423,16 @@ def _iter_line_matches(
     lines, starts = _split_lines(original_text, breaks)
     stripped = [line.rstrip() for line in lines]
 
-    count = len(search_lines)
-    candidates = range(len(lines) - count + 1)
-
-    def match_at(index: int, **details) -> _LineMatch:
-        # Whitespace after the last line stays: it may separate code from an
-        # EVOLVE marker that follows on the same line.
-        end = starts[index + count - 1] + len(stripped[index + count - 1])
-        pos = starts[index]
-        return _LineMatch(original_text[pos:end], pos, end, **details)
-
-    for index in candidates:
-        if stripped[index : index + count] == search_lines:
-            yield match_at(index)
+    yield from _iter_exact_line_matches(
+        search_lines, original_text, lines, starts, stripped
+    )
 
     # A block that names its lines without their trailing comments: the code
     # is the same, so this comes before any guess about indentation. The
     # comment after the last line is not part of the match and stays.
-    for index in candidates:
-        if stripped[index : index + count] != search_lines and all(
-            line == code or _is_code_then_comment(line, code, comment_openers)
-            for line, code in zip(stripped[index : index + count], search_lines)
-        ):
-            match = match_at(index, looseness=1)
-            end = starts[index + count - 1] + len(search_lines[-1])
-            yield match._replace(text=original_text[match.pos : end], end=end)
+    yield from _iter_comment_stripped_matches(
+        search_lines, original_text, lines, starts, stripped, comment_openers
+    )
 
     first_search_line = search_lines[0].strip()
     if not first_search_line:
@@ -259,40 +443,22 @@ def _iter_line_matches(
     # line in the original and shift the whole block by it, so lines that
     # dedent below the first line keep dedenting and cannot be flattened onto
     # a same-indent block that lives in a different scope.
-    base_indent = _indent_of(search_lines[0])
-    for index in candidates:
-        line = lines[index]
-        if line.strip() != first_search_line:
-            continue
-        indent_offset = _indent_of(line) - base_indent
-        indent_chars = line[: _indent_of(line)]
-        shifted = _shift_indentation(search_text, indent_offset, indent_chars)
-        shifted_lines = shifted.split("\n")
-        if shifted_lines == search_lines:
-            continue  # same as the unshifted block, handled above
-        if stripped[index : index + count] == shifted_lines:
-            yield match_at(
-                index,
-                looseness=2,
-                indent_offset=indent_offset,
-                indent_chars=indent_chars,
-            )
+    yield from _iter_reindented_matches(
+        search_text,
+        search_lines,
+        first_search_line,
+        original_text,
+        lines,
+        starts,
+        stripped,
+    )
 
     # A block whose first line alone lost leading whitespace still names whole
     # lines. It matches from where its text starts inside the indentation, so
     # the replacement keeps the indentation the block left out.
-    for index in candidates:
-        line = stripped[index]
-        missing_indent = len(line) - len(search_lines[0])
-        if (
-            missing_indent > 0
-            and line.endswith(search_lines[0])
-            and not line[:missing_indent].strip()
-            and stripped[index + 1 : index + count] == search_lines[1:]
-        ):
-            match = match_at(index, looseness=3)
-            pos = match.pos + missing_indent
-            yield match._replace(text=original_text[pos : match.end], pos=pos)
+    yield from _iter_missing_indent_matches(
+        search_lines, original_text, lines, starts, stripped
+    )
 
 
 def _find_indented_match(search_text: str, original_text: str) -> tuple[str, int]:
@@ -324,31 +490,11 @@ def _apply_indentation_to_replace(
 def _clean_evolve_markers(text: str) -> str:
     """Remove EVOLVE-BLOCK-START and EVOLVE-BLOCK-END markers from text
     if present."""
-    # Remove various forms of EVOLVE markers that might appear in patches
-    patterns_to_remove = [
-        r"^\s*#\s*EVOLVE-BLOCK-START\s*$",  # Python style
-        r"^\s*//\s*EVOLVE-BLOCK-START\s*$",  # C/C++/CUDA style
-        r"^\s*!\s*EVOLVE-BLOCK-START\s*$",  # Fortran style
-        r"^\s*<!--\s*EVOLVE-BLOCK-START\s*-->\s*$",  # HTML/Markdown style
-        r"^\s*\(\*\s*EVOLVE-BLOCK-START\s*\*\)\s*$",  # Wolfram style
-        r"^\s*EVOLVE-BLOCK-START\s*$",  # Plain text
-        r"^\s*#\s*EVOLVE-BLOCK-END\s*$",  # Python style
-        r"^\s*//\s*EVOLVE-BLOCK-END\s*$",  # C/C++/CUDA
-        r"^\s*!\s*EVOLVE-BLOCK-END\s*$",  # Fortran style
-        r"^\s*<!--\s*EVOLVE-BLOCK-END\s*-->\s*$",  # HTML/Markdown style
-        r"^\s*\(\*\s*EVOLVE-BLOCK-END\s*\*\)\s*$",  # Wolfram style
-        r"^\s*EVOLVE-BLOCK-END\s*$",  # Plain text
-    ]
+    if "EVOLVE-BLOCK" not in text:
+        return text
 
-    cleaned_text = text
-    markers_found = False
-
-    for pattern in patterns_to_remove:
-        if re.search(pattern, cleaned_text, flags=re.MULTILINE):
-            markers_found = True
-            cleaned_text = re.sub(pattern, "", cleaned_text, flags=re.MULTILINE)
-
-    if markers_found:
+    cleaned_text = _EVOLVE_MARKER_LINE_RE.sub("", text)
+    if cleaned_text != text:
         logger.debug("Removed EVOLVE-BLOCK markers from patch text")
 
     return cleaned_text
@@ -389,11 +535,13 @@ def _reject_marker_only_search(patch_text: str, original: str) -> None:
     region. A START marker, or any marker in a file with several regions,
     points somewhere else.
     """
-    single_region = len(_mutable_ranges(original)) == 1
+    single_region: Optional[bool] = None
     for block in PATCH_PATTERN.finditer(patch_text):
         search = block.group(1)
         if not search.strip() or _clean_evolve_markers(search).strip():
             continue
+        if single_region is None:
+            single_region = len(_mutable_ranges(original)) == 1
         if single_region and not EVOLVE_START.search(search):
             continue
         raise PatchError(_MARKER_ONLY_SEARCH_ERROR)
@@ -428,19 +576,40 @@ def _find_similar_lines(
     import difflib
 
     search_line_clean = search_line.strip()
-    if not search_line_clean:
+    if not search_line_clean or max_suggestions <= 0:
         return []
 
     original_lines = original_text.splitlines()
     similarities = []
+
+    # Reuse one SequenceMatcher with search_line_clean as seq2 so its b2j
+    # character index is built once, and prune with exact ratio upper bounds.
+    matcher = difflib.SequenceMatcher()
+    matcher.set_seq2(search_line_clean)
+    len_search = len(search_line_clean)
 
     for i, line in enumerate(original_lines):
         line_clean = line.strip()
         if not line_clean:
             continue
 
-        # Calculate similarity ratio
-        ratio = difflib.SequenceMatcher(None, search_line_clean, line_clean).ratio()
+        len_line = len(line_clean)
+        # Exact upper bound from lengths alone: 2 * min(a, b) / (a + b) <= 0.6
+        # <=> 7 * min(a, b) <= 3 * max(a, b).
+        if len_line <= len_search:
+            if 7 * len_line <= 3 * len_search:
+                continue
+        else:
+            if 7 * len_search <= 3 * len_line:
+                continue
+
+        matcher.set_seq1(line_clean)
+        if (
+            matcher.real_quick_ratio() <= 0.6
+            or matcher.quick_ratio() <= 0.6
+        ):
+            continue
+        ratio = matcher.ratio()
         if ratio > 0.6:  # Only suggest lines with >60% similarity
             similarities.append((line, i + 1, ratio))
 
@@ -450,16 +619,78 @@ def _find_similar_lines(
 
 
 def _block_ratio_bounds(
-    search_block: str, lines: List[str], size: int
+    search_block: str, lines: List[str], size: int, original_text: str = ""
 ) -> List[Tuple[float, int]]:
     """Bound the ratio of the search block against every block of `size` lines.
 
     The bound is SequenceMatcher.quick_ratio(): the characters two texts share,
     counted without order. ratio() only counts characters matched in order, so
-    it is never higher. The counts are updated as the block slides down a line.
+    it is never higher.
 
     Returns (bound, -start index) pairs.
     """
+    num_lines = len(lines)
+    num_windows = num_lines - size + 1
+    if num_windows <= 0:
+        return []
+
+    # Vectorized C/NumPy path for ASCII inputs: count only the distinct
+    # non-newline characters present in search_block via a compact lookup table
+    # and compute all sliding-window sums with a contiguous prefix sum.
+    if (
+        original_text
+        and search_block.isascii()
+        and original_text.isascii()
+        and size > 0
+    ):
+        import numpy as np
+
+        raw = original_text.encode("ascii")
+        line_lens = np.fromiter(
+            (len(line) for line in lines), dtype=np.intp, count=num_lines
+        )
+        expected_bytes = line_lens + 1
+        if int(expected_bytes.sum()) == len(raw):
+            s_arr = np.frombuffer(search_block.encode("ascii"), dtype=np.uint8)
+            wanted = np.bincount(s_arr, minlength=128)
+            # Every window of `size` joined lines contains exactly `size - 1`
+            # newlines, which match the `size - 1` newlines in `search_block`.
+            base_shared = size - 1
+            wanted_nz = np.array(
+                [k for k in range(128) if k != 10 and wanted[k] > 0],
+                dtype=np.intp,
+            )
+            arr = np.frombuffer(raw, dtype=np.uint8)
+            if wanted_nz.size > 0:
+                lut = np.zeros(128, dtype=np.uint8)
+                lut[wanted_nz] = np.arange(1, wanted_nz.size + 1, dtype=np.uint8)
+                mapped = lut[arr]
+                keep = mapped != 0
+                line_ids = np.repeat(
+                    np.arange(num_lines, dtype=np.intp), expected_bytes
+                )
+                hist_t = np.bincount(
+                    mapped[keep].astype(np.intp) * num_lines + line_ids[keep],
+                    minlength=(wanted_nz.size + 1) * num_lines,
+                ).reshape(wanted_nz.size + 1, num_lines)[1:]
+                cs = np.empty((wanted_nz.size, num_lines + 1), dtype=np.int32)
+                cs[:, 0] = 0
+                np.cumsum(hist_t, axis=1, out=cs[:, 1:])
+                win_counts = cs[:, size:] - cs[:, :-size]
+                shared = base_shared + np.minimum(
+                    win_counts, wanted[wanted_nz, None]
+                ).sum(axis=0)
+            else:
+                shared = np.full(num_windows, base_shared, dtype=np.int32)
+
+            ll_cs = np.empty(num_lines + 1, dtype=np.int32)
+            ll_cs[0] = 0
+            np.cumsum(line_lens, out=ll_cs[1:])
+            base_len = len(search_block) + (size - 1)
+            lengths = (base_len + (ll_cs[size:] - ll_cs[:-size])).astype(np.float64)
+            ratios = (2.0 * shared) / lengths
+            return [(float(r), -start) for start, r in enumerate(ratios.tolist())]
+
     wanted = Counter(search_block)
     block = Counter("\n" * (size - 1))
     for line in lines[:size]:
@@ -467,7 +698,7 @@ def _block_ratio_bounds(
     length = len(search_block) + sum(block.values())
 
     bounds = []
-    for start in range(len(lines) - size + 1):
+    for start in range(num_windows):
         if start:
             block.subtract(lines[start - 1])
             block.update(lines[start + size - 1])
@@ -499,15 +730,32 @@ def _find_best_match_with_diff(
     best = (0.7, float("inf"))
     best_start_line = 0
 
-    for bound in sorted(
-        _block_ratio_bounds(search_block, original_lines, search_len), reverse=True
-    ):
+    # Filter out windows whose exact upper bound cannot beat the initial 0.7
+    # threshold before sorting.
+    viable_bounds = [
+        bound
+        for bound in _block_ratio_bounds(
+            search_block, original_lines, search_len, original_text
+        )
+        if bound > best
+    ]
+    if not viable_bounds:
+        return None
+
+    # Reuse one SequenceMatcher keeping (search_block, candidate_text) order so
+    # tie-breaking and autojunk match SequenceMatcher(None, search_block, cand).
+    matcher = difflib.SequenceMatcher()
+
+    for bound in sorted(viable_bounds, reverse=True):
         if bound <= best:
             break
         start = -bound[1]
         candidate_lines = original_lines[start : start + search_len]
         candidate_text = "\n".join(candidate_lines)
-        ratio = difflib.SequenceMatcher(None, search_block, candidate_text).ratio()
+        matcher.set_seqs(search_block, candidate_text)
+        if matcher.real_quick_ratio() < best[0]:
+            continue
+        ratio = matcher.ratio()
 
         if (ratio, -start) > best:
             best = (ratio, -start)
@@ -932,11 +1180,57 @@ def apply_search_replace(
         # names immutable code as written must not fall back to an editable
         # look-alike at another indentation.
         boundaries = [offset for span in mutable for offset in span]
-        matches = list(
-            _iter_line_matches(search, new_text, boundaries, _comment_openers(new_text))
-        )
-        matches = [m for m in matches if m.looseness == matches[0].looseness]
-        match = next((m for m in matches if _inside((m.pos, m.end), mutable)), None)
+        match: Optional[_LineMatch] = None
+        matches: List[_LineMatch] = []
+        if search.strip():
+            search_lines = [line.rstrip() for line in search.split("\n")]
+            lines, starts = _split_lines(new_text, boundaries)
+            stripped = [line.rstrip() for line in lines]
+            first_search_line = search_lines[0].strip()
+            openers = _comment_openers(new_text)
+
+            # Evaluate looseness tiers lazily: stop at the first tier that
+            # yields any match (matching the previous behavior of discarding
+            # all matches looser than matches[0].looseness) and stop scanning
+            # that tier as soon as an editable match is found.
+            tier_iters = [
+                _iter_exact_line_matches(
+                    search_lines, new_text, lines, starts, stripped
+                ),
+                _iter_comment_stripped_matches(
+                    search_lines, new_text, lines, starts, stripped, openers
+                ),
+            ]
+            if first_search_line:
+                tier_iters.append(
+                    _iter_reindented_matches(
+                        search,
+                        search_lines,
+                        first_search_line,
+                        new_text,
+                        lines,
+                        starts,
+                        stripped,
+                    )
+                )
+                tier_iters.append(
+                    _iter_missing_indent_matches(
+                        search_lines, new_text, lines, starts, stripped
+                    )
+                )
+
+            for tier_iter in tier_iters:
+                tier_matches: List[_LineMatch] = []
+                for candidate in tier_iter:
+                    if _inside((candidate.pos, candidate.end), mutable):
+                        match = candidate
+                        break
+                    tier_matches.append(candidate)
+                if match is not None:
+                    break
+                if tier_matches:
+                    matches = tier_matches
+                    break
 
         if match is None:
             if matches:
