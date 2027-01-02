@@ -3,6 +3,7 @@ import logging
 import sqlite3
 import threading
 import time
+from _thread import LockType
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from functools import wraps
@@ -91,9 +92,7 @@ class DatabaseConfig:
     island_spawn_subtree_size: int = 1  # Max programs to copy (1=single, >1=subtree)
 
     # Parent selection parameters
-    parent_selection_strategy: str = (
-        "weighted"  # "weighted"/"power_law" / "beam_search"
-    )
+    parent_selection_strategy: str = "weighted"
 
     # Power-law parent selection parameters
     exploitation_alpha: float = 1.0  # 0=uniform, 1=power-law
@@ -116,7 +115,32 @@ class DatabaseConfig:
     # Weights represent relative importance after rank normalization
     archive_criteria: Dict[str, float] = field(default_factory=default_archive_criteria)
 
+    # Pareto parent selection parameters
+    pareto_objectives: Optional[List[Dict[str, Any]]] = None
+    pareto_tournament_size: int = 2
+    pareto_selection_mode: str = "tournament"
+    pareto_front_decay: float = 0.5
+    pareto_seed: Optional[int] = None
+
     def __post_init__(self):
+        if self.parent_selection_strategy == "pareto":
+            from .pareto import (
+                normalize_pareto_objectives,
+                validate_front_decay,
+                validate_tournament_size,
+            )
+
+            normalize_pareto_objectives(self.pareto_objectives, self.archive_criteria)
+            if self.pareto_selection_mode not in ("tournament", "front_weighted"):
+                raise ValueError(
+                    "pareto_selection_mode must be 'tournament' or 'front_weighted'"
+                )
+            validate_tournament_size(self.pareto_tournament_size)
+            validate_front_decay(self.pareto_front_decay)
+            seed = self.pareto_seed
+            if seed is not None and (type(seed) is not int or seed < 0):
+                raise ValueError("pareto_seed must be a non-negative integer or None")
+
         if self.parent_selection_strategy != "tournament":
             return
         for name in ("tournament_top_k", "tournament_num_draws"):
@@ -317,6 +341,13 @@ class ProgramDatabase:
         read_only: bool = False,
     ):
         self.config = config
+        self._pareto_rng: Optional[np.random.Generator] = None
+        self._pareto_rng_lock: Optional[LockType] = None
+        if (
+            config.parent_selection_strategy == "pareto"
+            and config.pareto_seed is not None
+        ):
+            self._pareto_rng = np.random.default_rng(config.pareto_seed)
         self.embedding_model = embedding_model
         self.conn: Optional[sqlite3.Connection] = None
         self.cursor: Optional[sqlite3.Cursor] = None
@@ -1621,6 +1652,21 @@ class ProgramDatabase:
             return initialized_islands
         return None
 
+    def _parent_selector(self) -> CombinedParentSelector:
+        return CombinedParentSelector(
+            cursor=self.cursor,
+            conn=self.conn,
+            config=self.config,
+            get_program_func=self.get,
+            best_program_id=self.best_program_id,
+            beam_search_parent_id=self.beam_search_parent_id,
+            last_iteration=self.last_iteration,
+            update_metadata_func=self._set_beam_search_parent_id,
+            get_best_program_func=self.get_best_program,
+            pareto_rng=self._pareto_rng,
+            pareto_rng_lock=self._pareto_rng_lock,
+        )
+
     @db_retry()
     def sample(
         self,
@@ -1671,21 +1717,7 @@ class ProgramDatabase:
 
         logger.debug(f"Sampling from island {sampled_island}")
 
-        # Use CombinedParentSelector with island constraint
-        # Don't pass update_metadata_func in read-only mode to avoid retry noise
-        parent_selector = CombinedParentSelector(
-            cursor=self.cursor,
-            conn=self.conn,
-            config=self.config,
-            get_program_func=self.get,
-            best_program_id=self.best_program_id,
-            beam_search_parent_id=self.beam_search_parent_id,
-            last_iteration=self.last_iteration,
-            update_metadata_func=self._set_beam_search_parent_id,
-            get_best_program_func=self.get_best_program,
-        )
-
-        parent = parent_selector.sample_parent(island_idx=sampled_island)
+        parent = self._parent_selector().sample_parent(island_idx=sampled_island)
         if not parent:
             raise RuntimeError(f"Failed to sample parent from island {sampled_island}")
 
@@ -1857,22 +1889,7 @@ class ProgramDatabase:
 
         logger.debug(f"Sampling from island {sampled_island}")
 
-        # Use CombinedParentSelector with island constraint
-        # Don't pass update_metadata_func in read-only mode to avoid retry noise
-        parent_selector = CombinedParentSelector(
-            cursor=self.cursor,
-            conn=self.conn,
-            config=self.config,
-            get_program_func=self.get,
-            best_program_id=self.best_program_id,
-            beam_search_parent_id=self.beam_search_parent_id,
-            last_iteration=self.last_iteration,
-            update_metadata_func=self._set_beam_search_parent_id,
-            get_best_program_func=self.get_best_program,
-        )
-
-        # Use the new method that returns fix mode
-        parent, needs_fix = parent_selector.sample_parent_with_fix_mode(
+        parent, needs_fix = self._parent_selector().sample_parent_with_fix_mode(
             island_idx=sampled_island
         )
         if not parent:

@@ -114,6 +114,11 @@ class AsyncProgramDatabase:
             enable_deadlock_debugging: Enable detailed deadlock monitoring and logging
         """
         self.sync_db = sync_db
+        # All wrappers and the original database must serialize the same stream.
+        if sync_db._pareto_rng is not None:
+            with sync_db._run_state_lock:
+                if sync_db._pareto_rng_lock is None:
+                    sync_db._pareto_rng_lock = threading.Lock()
         # Use multiple workers for better concurrency with proper coordination
         if max_workers < 1:
             max_workers = 1
@@ -202,6 +207,13 @@ class AsyncProgramDatabase:
             except Exception as e:
                 logger.error(f"Error in deadlock monitoring: {e}")
 
+    def _sampling_database(self) -> ProgramDatabase:
+        """Open a worker-local reader while preserving the database's RNG stream."""
+        reader = ProgramDatabase(self.sync_db.config, read_only=True)
+        reader._pareto_rng = self.sync_db._pareto_rng
+        reader._pareto_rng_lock = self.sync_db._pareto_rng_lock
+        return reader
+
     async def sample_async(
         self,
         target_generation=None,
@@ -224,7 +236,7 @@ class AsyncProgramDatabase:
 
         # Run in executor with thread-safe database operations
         try:
-            # Use semaphore to prevent concurrent database operations
+            # Bound concurrency while keeping SQLite connections thread-local.
             async with self._db_semaphore:
                 await asyncio.sleep(0)  # Yield control to event loop
 
@@ -232,10 +244,7 @@ class AsyncProgramDatabase:
                     thread_op_id = self._debug_track_start("sample_thread_safe")
                     thread_db = None
                     try:
-                        # Create a new ProgramDatabase instance for this thread
-                        from .dbase import ProgramDatabase
-
-                        thread_db = ProgramDatabase(self.sync_db.config, read_only=True)
+                        thread_db = self._sampling_database()
                         if hasattr(thread_db, "set_display_console"):
                             thread_db.set_display_console(
                                 getattr(self.sync_db, "display_console", None)
@@ -299,9 +308,7 @@ class AsyncProgramDatabase:
                     )
                     thread_db = None
                     try:
-                        from .dbase import ProgramDatabase
-
-                        thread_db = ProgramDatabase(self.sync_db.config, read_only=True)
+                        thread_db = self._sampling_database()
                         if hasattr(thread_db, "set_display_console"):
                             thread_db.set_display_console(
                                 getattr(self.sync_db, "display_console", None)
